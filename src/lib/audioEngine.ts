@@ -36,6 +36,7 @@ type PlaybackStatusListener = (status: PlaybackStatus, driftMs: number | null) =
 export class SyncAudioEngine {
   private ctx: AudioContext | null = null;
   private gainNode: GainNode | null = null;
+  private analyserNode: AnalyserNode | null = null;
   private decodedTrackId: string | null = null;
   private decodedBuffer: AudioBuffer | null = null;
   private activeSource: AudioBufferSourceNode | null = null;
@@ -63,6 +64,7 @@ export class SyncAudioEngine {
   private wakeLockSentinel: WakeLockSentinel | null = null;
   private stateListeners = new Set<AudioStateListener>();
   private statusListeners = new Set<PlaybackStatusListener>();
+  private endedListeners = new Set<(trackId: string) => void>();
   private abortController: AbortController | null = null;
 
   onDiagnostics(listener: AudioStateListener): () => void {
@@ -74,6 +76,24 @@ export class SyncAudioEngine {
   onPlaybackStatus(listener: PlaybackStatusListener): () => void {
     this.statusListeners.add(listener);
     return () => this.statusListeners.delete(listener);
+  }
+
+  onTrackEnded(listener: (trackId: string) => void): () => void {
+    this.endedListeners.add(listener);
+    return () => this.endedListeners.delete(listener);
+  }
+
+  /** Reads live FFT magnitudes (0..255) for real-time audio visualization. */
+  getFrequencyData(target: Uint8Array<ArrayBuffer>): boolean {
+    if (!this.analyserNode || !this.activeSource || this.localPlaybackStatus !== 'playing') {
+      return false;
+    }
+    this.analyserNode.getByteFrequencyData(target);
+    return true;
+  }
+
+  getFrequencyBinCount(): number {
+    return this.analyserNode ? this.analyserNode.frequencyBinCount : 32;
   }
 
   private emitDiagnostics(): void {
@@ -137,7 +157,11 @@ export class SyncAudioEngine {
       this.ctx = new AudioCtx({ latencyHint: 'interactive' });
       this.gainNode = this.ctx.createGain();
       this.gainNode.gain.value = this.volume;
-      this.gainNode.connect(this.ctx.destination);
+      this.analyserNode = this.ctx.createAnalyser();
+      this.analyserNode.fftSize = 64;
+      this.analyserNode.smoothingTimeConstant = 0.78;
+      this.gainNode.connect(this.analyserNode);
+      this.analyserNode.connect(this.ctx.destination);
       this.ctx.addEventListener('statechange', () => {
         this.emitDiagnostics();
       });
@@ -225,7 +249,11 @@ export class SyncAudioEngine {
       this.ctx = new AudioCtx({ latencyHint: 'interactive' });
       this.gainNode = this.ctx.createGain();
       this.gainNode.gain.value = this.volume;
-      this.gainNode.connect(this.ctx.destination);
+      this.analyserNode = this.ctx.createAnalyser();
+      this.analyserNode.fftSize = 64;
+      this.analyserNode.smoothingTimeConstant = 0.78;
+      this.gainNode.connect(this.analyserNode);
+      this.analyserNode.connect(this.ctx.destination);
       this.ctx.addEventListener('statechange', () => this.emitDiagnostics());
     }
 
@@ -395,10 +423,14 @@ export class SyncAudioEngine {
 
     source.onended = () => {
       if (this.activeSource === source) {
+        const finishedId = this.decodedTrackId;
         this.activeSource = null;
         this.stopDriftLoop();
         this.setLocalStatus('stopped');
         this.emitDiagnostics();
+        if (finishedId) {
+          for (const listener of this.endedListeners) listener(finishedId);
+        }
       }
     };
 

@@ -6,6 +6,7 @@ import {
   Download,
   ListMusic,
   LogOut,
+  Sparkles,
   Users,
   Volume2,
   WifiOff,
@@ -17,9 +18,19 @@ import type {
   RoomSnapshot,
   ServerWsMessage,
 } from '../shared/protocol';
-import { clientTimeToServerTime, getExpectedPlaybackOffsetSec, serverTimeToClientTime } from '../shared/syncMath';
+import {
+  clientTimeToServerTime,
+  getExpectedPlaybackOffsetSec,
+  serverTimeToClientTime,
+} from '../shared/syncMath';
 import { SyncAudioEngine, type AudioDiagnostics } from './lib/audioEngine';
 import { formatRoomCode, formatSignedMs, syncQualityLabel } from './lib/format';
+import {
+  clearRecentTracks,
+  loadRecentTracks,
+  recordRecentTrack,
+  type RecentTrackEntry,
+} from './lib/recentTracks';
 import { PulseSyncWsClient, type SyncTelemetry } from './lib/wsClient';
 import { DelaySlider } from './components/DelaySlider';
 import { DiagnosticsPanel } from './components/DiagnosticsPanel';
@@ -35,7 +46,7 @@ const DELAY_STORAGE_KEY = 'pulsesync_device_delay_ms';
 
 interface SessionState {
   roomCode: string;
-  token: string; // Held strictly in JS/React memory (never localStorage/sessionStorage)
+  token: string;
   role: 'host' | 'participant';
   participantId: string;
 }
@@ -70,13 +81,15 @@ export default function App() {
   const [homeLoading, setHomeLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
+  const [joinedToast, setJoinedToast] = useState<string | null>(null);
   const [roomClosedReason, setRoomClosedReason] = useState<'host_closed' | 'expired' | null>(null);
+  const [recentTracks, setRecentTracks] = useState<RecentTrackEntry[]>(() => loadRecentTracks());
 
-  // Audio download / Ready state
   const [downloadState, setDownloadState] = useState<DownloadState>('idle');
   const [downloadProgress, setDownloadProgress] = useState(0);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [downloadedTrackId, setDownloadedTrackId] = useState<string | null>(null);
+  const [artworkUrl, setArtworkUrl] = useState<string | null>(null);
   const [isReady, setIsReady] = useState(false);
   const [localPlaybackStatus, setLocalPlaybackStatus] = useState<PlaybackStatus>('stopped');
   const [positionSec, setPositionSec] = useState(0);
@@ -115,6 +128,15 @@ export default function App() {
   const lastCommandSeqRef = useRef<number>(0);
   const syncOffsetRef = useRef<number>(0);
   const noticeTimerRef = useRef<number | null>(null);
+  const joinedToastTimerRef = useRef<number | null>(null);
+  const knownParticipantIdsRef = useRef<Set<string>>(new Set());
+  const snapshotRef = useRef<RoomSnapshot | null>(null);
+  const sessionRef = useRef<SessionState | null>(null);
+  const lastAutoAdvancedTrackIdRef = useRef<string | null>(null);
+  const artworkBlobUrlRef = useRef<string | null>(null);
+
+  snapshotRef.current = snapshot;
+  sessionRef.current = session;
 
   const showNotice = useCallback((msg: string) => {
     setNoticeMsg(msg);
@@ -122,7 +144,23 @@ export default function App() {
     noticeTimerRef.current = window.setTimeout(() => setNoticeMsg(null), 3200);
   }, []);
 
-  // Initialize singleton Web Audio engine once
+  const showJoinedToast = useCallback((name: string) => {
+    setJoinedToast(`${name} joined the room`);
+    if (joinedToastTimerRef.current !== null) window.clearTimeout(joinedToastTimerRef.current);
+    joinedToastTimerRef.current = window.setTimeout(() => setJoinedToast(null), 3400);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+      if (joinedToastTimerRef.current !== null) window.clearTimeout(joinedToastTimerRef.current);
+      if (artworkBlobUrlRef.current) {
+        URL.revokeObjectURL(artworkBlobUrlRef.current);
+        artworkBlobUrlRef.current = null;
+      }
+    };
+  }, []);
+
   useEffect(() => {
     const engine = new SyncAudioEngine();
     engine.setDeviceDelayMs(deviceDelayMs);
@@ -138,22 +176,33 @@ export default function App() {
         driftMs,
       });
     });
+    const unsubEnded = engine.onTrackEnded((finishedTrackId) => {
+      const sess = sessionRef.current;
+      const snap = snapshotRef.current;
+      if (!sess || sess.role !== 'host' || !snap) return;
+      if (snap.playlist.length <= 1) return;
+      const activeTrack =
+        snap.currentTrackIndex >= 0 ? snap.playlist[snap.currentTrackIndex] ?? null : null;
+      if (!activeTrack || activeTrack.id !== finishedTrackId) return;
+      if (lastAutoAdvancedTrackIdRef.current === finishedTrackId) return;
+      lastAutoAdvancedTrackIdRef.current = finishedTrackId;
+      wsClientRef.current?.send({ type: 'host:next' });
+    });
 
     return () => {
       unsubDiag();
       unsubStatus();
+      unsubEnded();
       engine.destroy();
       engineRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Keep local volume synced
   useEffect(() => {
     engineRef.current?.setVolume(volume);
   }, [volume]);
 
-  // Persist manual per-device latency offset (non-sensitive UI pref)
   const handleDeviceDelayChange = useCallback((nextMs: number) => {
     const clamped = Math.max(-250, Math.min(250, Math.round(nextMs)));
     setDeviceDelayMs(clamped);
@@ -169,7 +218,6 @@ export default function App() {
     });
   }, []);
 
-  // Send compact status update helper
   const reportStatus = useCallback(
     (patch: Parameters<PulseSyncWsClient['send']>[0] & { type: 'participant:status' }) => {
       wsClientRef.current?.send(patch);
@@ -177,10 +225,10 @@ export default function App() {
     []
   );
 
-  // Connect WebSocket when session is established
   useEffect(() => {
     if (!session) return;
     lastCommandSeqRef.current = 0;
+    lastAutoAdvancedTrackIdRef.current = null;
 
     const client = new PulseSyncWsClient(session.roomCode, session.token, session.role, {
       onConnectionChange: (state) => {
@@ -203,12 +251,12 @@ export default function App() {
       },
       onMessage: (msg: ServerWsMessage) => {
         if (msg.type === 'room:snapshot') {
+          knownParticipantIdsRef.current = new Set(msg.snapshot.participants.map((p) => p.id));
           setSnapshot(msg.snapshot);
           if (msg.snapshot.playback.commandSeq >= lastCommandSeqRef.current) {
             lastCommandSeqRef.current = msg.snapshot.playback.commandSeq;
             engineRef.current?.applyPlaybackState(msg.snapshot.playback);
           }
-          // Report initial status on connect/reconnect
           client.send({
             type: 'participant:status',
             audioContextState: engineRef.current?.getDiagnostics().contextState || 'uninitialized',
@@ -221,6 +269,15 @@ export default function App() {
         }
 
         if (msg.type === 'participants:update') {
+          const prevIds = knownParticipantIdsRef.current;
+          const newcomer = msg.participants.find(
+            (p) => !prevIds.has(p.id) && p.id !== session.participantId && p.connectionState === 'connected'
+          );
+          knownParticipantIdsRef.current = new Set(msg.participants.map((p) => p.id));
+          if (newcomer) {
+            showJoinedToast(newcomer.name);
+          }
+
           setSnapshot((prev) =>
             prev
               ? {
@@ -249,9 +306,9 @@ export default function App() {
         }
 
         if (msg.type === 'playback:command') {
-          // Guard against stale commands using monotonic sequence numbers
           if (msg.playback.commandSeq < lastCommandSeqRef.current) return;
           lastCommandSeqRef.current = msg.playback.commandSeq;
+          lastAutoAdvancedTrackIdRef.current = null;
 
           setSnapshot((prev) =>
             prev
@@ -311,7 +368,60 @@ export default function App() {
 
   const isYoutubeTrack = currentTrack?.format === 'youtube';
 
-  // Download and decode current track whenever it changes (skip HTTP download for YouTube links)
+  // Fetch authenticated embedded ID3 artwork as a Blob URL (never put auth token in <img src>)
+  useEffect(() => {
+    let cancelled = false;
+    const revokePrev = () => {
+      if (artworkBlobUrlRef.current) {
+        URL.revokeObjectURL(artworkBlobUrlRef.current);
+        artworkBlobUrlRef.current = null;
+      }
+    };
+
+    if (!session || !currentTrack || !currentTrack.hasArtwork) {
+      revokePrev();
+      setArtworkUrl(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    fetch(
+      `/api/rooms/${encodeURIComponent(session.roomCode)}/tracks/${encodeURIComponent(currentTrack.id)}/artwork`,
+      {
+        headers: { Authorization: `Bearer ${session.token}` },
+        signal: controller.signal,
+      }
+    )
+      .then((res) => (res.ok ? res.blob() : null))
+      .then((blob) => {
+        if (cancelled || !blob) return;
+        revokePrev();
+        const url = URL.createObjectURL(blob);
+        artworkBlobUrlRef.current = url;
+        setArtworkUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          revokePrev();
+          setArtworkUrl(null);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [session, currentTrack]);
+
+  // Persist non-sensitive recently played metadata locally once playback starts
+  const playbackStatus = snapshot?.playback.status;
+  useEffect(() => {
+    if (!currentTrack || !playbackStatus) return;
+    if (playbackStatus === 'playing' || playbackStatus === 'scheduled') {
+      setRecentTracks(recordRecentTrack(currentTrack));
+    }
+  }, [currentTrack, playbackStatus]);
+
   const downloadCurrentTrack = useCallback(async () => {
     if (!session || !currentTrack || !engineRef.current) return;
     if (downloadedTrackId === currentTrack.id && downloadState === 'ready') return;
@@ -322,6 +432,7 @@ export default function App() {
       setDownloadState('ready');
       setDownloadProgress(100);
       setDownloadError(null);
+      setPositionSec(0);
       setYoutubeDurationSec(0);
       reportStatus({
         type: 'participant:status',
@@ -371,7 +482,6 @@ export default function App() {
         downloadProgress: 100,
       });
 
-      // If audio is already unlocked, automatically stay ready after track transition
       if (engineRef.current.getDiagnostics().contextState === 'running') {
         setIsReady(true);
         reportStatus({
@@ -408,7 +518,6 @@ export default function App() {
     }
   }, [currentTrack, downloadedTrackId, downloadCurrentTrack]);
 
-  // Smooth playback position & countdown ticker
   useEffect(() => {
     if (!snapshot) {
       setPositionSec(0);
@@ -422,7 +531,7 @@ export default function App() {
       const offset = syncOffsetRef.current;
 
       if (isYoutubeTrack) {
-        // YoutubeSyncPlayer updates positionSec smoothly from its own iframe loop
+        // YoutubeSyncPlayer updates positionSec smoothly from its iframe loop
       } else if (engineRef.current) {
         setPositionSec(engineRef.current.getCurrentPlaybackPositionSec());
       } else {
@@ -453,7 +562,6 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [snapshot, deviceDelayMs, beepServerStartMs, isYoutubeTrack]);
 
-  // Push AudioContext state updates to server
   useEffect(() => {
     if (!session) return;
     reportStatus({
@@ -462,7 +570,6 @@ export default function App() {
     });
   }, [audioDiag.contextState, session, reportStatus]);
 
-  // Re-evaluate Ready status if AudioContext becomes suspended while backgrounded
   const handleUnlockAndReady = async () => {
     if (!engineRef.current) return;
     try {
@@ -474,7 +581,6 @@ export default function App() {
           isReady: true,
           audioContextState: state,
         });
-        // Catch up immediately if playback is already active (late joiner / recovery)
         if (snapshot && snapshot.playback.status === 'playing') {
           engineRef.current.applyPlaybackState(snapshot.playback);
         }
@@ -492,7 +598,6 @@ export default function App() {
     showNotice(active ? 'Screen wake lock enabled' : 'Wake lock released');
   };
 
-  // REST Actions: Create Room / Join Room
   const handleCreateRoom = async (hostName: string) => {
     setHomeLoading(true);
     setErrorMsg(null);
@@ -508,6 +613,9 @@ export default function App() {
         setErrorMsg(data?.error || 'Could not create room.');
         return;
       }
+      knownParticipantIdsRef.current = new Set(
+        (data.snapshot?.participants || []).map((p: ParticipantView) => p.id)
+      );
       setSnapshot(data.snapshot);
       setSession({
         roomCode: data.roomCode,
@@ -517,7 +625,6 @@ export default function App() {
       });
       setActiveTab('play');
       window.history.replaceState(null, '', `/?room=${encodeURIComponent(data.roomCode)}`);
-      // Warm up AudioContext right from the Create click gesture when allowed
       void engineRef.current?.unlockContext().catch(() => {});
     } catch {
       setErrorMsg('Unable to reach server. Please try again.');
@@ -541,6 +648,9 @@ export default function App() {
         setErrorMsg(data?.error || 'Could not join room.');
         return;
       }
+      knownParticipantIdsRef.current = new Set(
+        (data.snapshot?.participants || []).map((p: ParticipantView) => p.id)
+      );
       setSnapshot(data.snapshot);
       setSession({
         roomCode,
@@ -566,26 +676,31 @@ export default function App() {
           headers: { Authorization: `Bearer ${session.token}` },
         });
       } catch {
-        // Fallback through WS
         wsClientRef.current?.send({ type: 'host:close_room' });
       }
     }
     engineRef.current?.unloadTrack();
     wsClientRef.current?.disconnect();
+    knownParticipantIdsRef.current = new Set();
     setSession(null);
     setSnapshot(null);
     setIsReady(false);
     setDownloadedTrackId(null);
     setDownloadState('idle');
     setErrorMsg(null);
+    setJoinedToast(null);
     setRoomClosedReason(null);
     window.history.replaceState(null, '', '/');
+  };
+
+  const handleClearRecent = () => {
+    clearRecentTracks();
+    setRecentTracks([]);
   };
 
   const isHost = session?.role === 'host';
   const audioNeedsUnlock = audioDiag.contextState !== 'running';
 
-  // Host plays -> auto-unlock AudioContext if needed
   const handleHostPlay = async () => {
     if (audioNeedsUnlock) {
       await handleUnlockAndReady();
@@ -617,23 +732,30 @@ export default function App() {
   const myParticipant: ParticipantView | undefined = snapshot?.participants.find(
     (p) => p.id === session?.participantId
   );
+  const hostParticipant: ParticipantView | undefined = snapshot?.participants.find(
+    (p) => p.isHost
+  );
 
-  // Room closed / expired state
   if (roomClosedReason) {
     return (
-      <div className="min-h-screen bg-[#0B0D10] text-[#F1F3F5] flex flex-col">
-        <header className="h-14 border-b border-[#232830] px-4 sm:px-6 flex items-center justify-between gap-8">
-          <span className="font-display text-lg font-semibold tracking-tight whitespace-nowrap shrink-0">
-            PulseSync
-          </span>
+      <div className="min-h-screen bg-[#050508] text-[#F5F7FF] flex flex-col">
+        <header className="h-14 border-b border-white/[0.08] px-4 sm:px-6 flex items-center justify-between gap-6">
+          <div className="inline-flex items-center gap-2.5 whitespace-nowrap shrink-0">
+            <span className="w-7 h-7 rounded-xl bg-gradient-to-br from-[#8B5CF6] to-[#38BDF8] flex items-center justify-center">
+              <Disc3 className="w-4 h-4 text-white" />
+            </span>
+            <span className="font-display text-lg font-semibold tracking-tight">PulseSync</span>
+          </div>
         </header>
         <main className="flex-1 flex items-center justify-center px-4">
-          <div className="max-w-md w-full rounded-2xl bg-[#12151A] border border-[#232830] p-6 text-center space-y-4">
-            <Disc3 className="w-8 h-8 mx-auto text-[#FF6B35]" />
+          <div className="max-w-md w-full glass-panel rounded-3xl p-7 text-center space-y-4 animate-view-enter">
+            <div className="w-12 h-12 mx-auto rounded-2xl bg-[#8B5CF6]/15 border border-[#8B5CF6]/30 flex items-center justify-center text-[#C4B5FD]">
+              <Disc3 className="w-6 h-6" />
+            </div>
             <h1 className="font-display text-2xl font-semibold">
               {roomClosedReason === 'expired' ? 'Room expired' : 'Room closed'}
             </h1>
-            <p className="text-sm text-[#98A2B3]">
+            <p className="text-sm text-[#9AA3BA]">
               All temporary audio files for this room have been deleted from the server.
             </p>
             <button
@@ -644,7 +766,7 @@ export default function App() {
                 setSnapshot(null);
                 window.history.replaceState(null, '', '/');
               }}
-              className="w-full min-h-[48px] rounded-xl bg-[#FF6B35] text-[#0B0D10] font-semibold text-sm hover:bg-[#FF8052] transition-colors cursor-pointer"
+              className="w-full min-h-[48px] rounded-2xl btn-neon-primary font-semibold text-sm cursor-pointer"
             >
               Back to home
             </button>
@@ -655,23 +777,43 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#0B0D10] text-[#F1F3F5] flex flex-col">
-      {/* Top Bar Contract: [Brand wordmark] — [Single-line nav tabs] — [1 primary action] */}
-      <header className="sticky top-0 z-30 h-14 bg-[#0B0D10]/92 backdrop-blur-md border-b border-[#232830]">
-        <div className="max-w-6xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-8">
+    <div className="min-h-screen bg-[#050508] text-[#F5F7FF] flex flex-col relative overflow-x-clip">
+      {/* Subtle ambient glow inside active room */}
+      {session && snapshot && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 overflow-hidden -z-0"
+        >
+          <div className="absolute -top-32 -left-24 w-[28rem] h-[28rem] rounded-full bg-[#8B5CF6]/14 blur-[120px] animate-ambient-drift" />
+          <div
+            className="absolute top-1/3 -right-32 w-[26rem] h-[26rem] rounded-full bg-[#38BDF8]/12 blur-[120px] animate-ambient-drift"
+            style={{ animationDelay: '-6s' }}
+          />
+        </div>
+      )}
+
+      {/* Top Bar */}
+      <header className="sticky top-0 z-30 h-14 bg-[#050508]/80 backdrop-blur-xl border-b border-white/[0.08]">
+        <div className="max-w-6xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-6">
           <a
             href="/"
             onClick={(e) => {
               if (!session) return;
               e.preventDefault();
             }}
-            className="font-display text-lg font-semibold tracking-tight text-[#F1F3F5] whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2.5 text-[#F5F7FF] whitespace-nowrap shrink-0"
           >
-            PulseSync
+            <span className="w-7 h-7 rounded-xl bg-gradient-to-br from-[#8B5CF6] via-[#6366F1] to-[#38BDF8] flex items-center justify-center shadow-[0_0_18px_rgba(139,92,246,0.45)]">
+              <Disc3 className="w-4 h-4 text-white" />
+            </span>
+            <span className="font-display text-lg font-semibold tracking-tight">PulseSync</span>
           </a>
 
           {session ? (
-            <nav className="hidden md:flex items-center gap-6 text-sm font-medium" aria-label="Room sections">
+            <nav
+              className="hidden md:flex items-center gap-6 text-sm font-medium"
+              aria-label="Room sections"
+            >
               {([
                 ['play', 'Playback'],
                 ['playlist', 'Playlist'],
@@ -682,10 +824,10 @@ export default function App() {
                   key={tab}
                   type="button"
                   onClick={() => setActiveTab(tab)}
-                  className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  className={`py-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     activeTab === tab
-                      ? 'border-[#FF6B35] text-[#F1F3F5]'
-                      : 'border-transparent text-[#98A2B3] hover:text-[#F1F3F5]'
+                      ? 'border-[#8B5CF6] text-[#F5F7FF]'
+                      : 'border-transparent text-[#9AA3BA] hover:text-[#F5F7FF]'
                   }`}
                 >
                   {label}
@@ -693,9 +835,9 @@ export default function App() {
               ))}
             </nav>
           ) : (
-            <div className="hidden md:flex items-center gap-6 text-sm text-[#98A2B3]">
-              <span className="whitespace-nowrap shrink-0">Web Audio API</span>
-              <span className="whitespace-nowrap shrink-0">NTP clock sync</span>
+            <div className="hidden md:flex items-center gap-6 text-sm text-[#9AA3BA]">
+              <span className="whitespace-nowrap shrink-0">Local MP3/WAV sync</span>
+              <span className="whitespace-nowrap shrink-0">QR room join</span>
               <span className="whitespace-nowrap shrink-0">No sign-up</span>
             </div>
           )}
@@ -705,14 +847,14 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void handleLeaveOrCloseRoom()}
-                className="min-h-[38px] inline-flex items-center gap-2 px-4 py-1.5 rounded-lg bg-[#181C23] border border-[#232830] text-xs font-medium text-[#F1F3F5] hover:border-[#F05A5A] hover:text-[#FCA5A5] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="min-h-[38px] inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-white/[0.05] border border-white/[0.1] text-xs font-medium text-[#F5F7FF] hover:border-[#FB7185]/60 hover:text-[#FECDD3] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 <span>{isHost ? 'Close room' : 'Leave'}</span>
               </button>
             ) : (
-              <span className="text-xs font-mono text-[#98A2B3] whitespace-nowrap shrink-0">
-                Room sync
+              <span className="text-xs font-mono text-[#9AA3BA] whitespace-nowrap shrink-0">
+                Multi-device audio
               </span>
             )}
           </div>
@@ -725,27 +867,38 @@ export default function App() {
           initialRoomCode={initialRoomCode}
           loading={homeLoading}
           error={errorMsg}
+          recentTracks={recentTracks}
           onCreateRoom={(name) => void handleCreateRoom(name)}
           onJoinRoom={(code, name) => void handleJoinRoom(code, name)}
           onClearError={() => setErrorMsg(null)}
+          onClearRecent={handleClearRecent}
         />
       ) : (
-        <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-5 pb-24 md:pb-10 space-y-5">
+        <main className="relative z-10 flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-5 pb-24 md:pb-10 space-y-5 animate-view-enter">
           {/* Room meta strip */}
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#98A2B3]">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span className="font-mono font-semibold text-[#F1F3F5]">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#9AA3BA]">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+              <span className="font-mono font-semibold text-[#F5F7FF]">
                 Room {formatRoomCode(session.roomCode)}
               </span>
               <span aria-hidden="true">·</span>
-              <span>{isHost ? 'Host' : 'Participant'}</span>
+              <span className={isHost ? 'text-[#C4B5FD] font-medium' : 'text-[#9AA3BA]'}>
+                {isHost ? 'Host' : 'Participant'}
+              </span>
               <span aria-hidden="true">·</span>
-              <span className={wsState === 'connected' ? 'text-[#2EC4A0]' : 'text-[#F0B429]'}>
-                {wsState === 'connected'
-                  ? 'Connected'
-                  : wsState === 'reconnecting'
-                    ? 'Reconnecting…'
-                    : 'Connecting…'}
+              <span className="inline-flex items-center gap-1.5">
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    wsState === 'connected' ? 'bg-[#2DD4BF]' : 'bg-[#FBBF24] animate-pulse'
+                  }`}
+                />
+                <span className={wsState === 'connected' ? 'text-[#2DD4BF]' : 'text-[#FBBF24]'}>
+                  {wsState === 'connected'
+                    ? 'Connected'
+                    : wsState === 'reconnecting'
+                      ? 'Reconnecting…'
+                      : 'Connecting…'}
+                </span>
               </span>
               {syncTelemetry.estimate && (
                 <>
@@ -759,28 +912,26 @@ export default function App() {
             </div>
 
             {!snapshot.hostConnected && !isHost && (
-              <span className="text-[#F0B429] font-medium">
+              <span className="text-[#FBBF24] font-medium">
                 Host disconnected — waiting to reconnect
               </span>
             )}
           </div>
 
-          {/* Connection recovery banner */}
           {wsState === 'reconnecting' && (
             <div
               role="status"
-              className="rounded-xl bg-[#F0B429]/12 border border-[#F0B429]/40 px-4 py-3 flex items-center gap-3 text-sm text-[#FDE68A]"
+              className="rounded-2xl bg-[#FBBF24]/12 border border-[#FBBF24]/35 px-4 py-3 flex items-center gap-3 text-sm text-[#FDE68A]"
             >
               <WifiOff className="w-4 h-4 shrink-0" />
               <span>Connection dropped. Reconnecting and syncing room state…</span>
             </div>
           )}
 
-          {/* Error / Notice banners */}
           {errorMsg && (
             <div
               role="alert"
-              className="rounded-xl bg-[#F05A5A]/12 border border-[#F05A5A]/40 px-4 py-3 flex items-center justify-between gap-3 text-sm text-[#FCA5A5]"
+              className="rounded-2xl bg-[#FB7185]/12 border border-[#FB7185]/35 px-4 py-3 flex items-center justify-between gap-3 text-sm text-[#FECDD3]"
             >
               <span>{errorMsg}</span>
               <button
@@ -796,20 +947,19 @@ export default function App() {
           {noticeMsg && (
             <div
               role="status"
-              className="rounded-xl bg-[#2EC4A0]/12 border border-[#2EC4A0]/40 px-4 py-2.5 text-sm text-[#99F6E4]"
+              className="rounded-2xl bg-[#2DD4BF]/12 border border-[#2DD4BF]/35 px-4 py-2.5 text-sm text-[#99F6E4]"
             >
               {noticeMsg}
             </div>
           )}
 
-          {/* AudioContext suspended recovery banner */}
           {currentTrack && !isYoutubeTrack && audioNeedsUnlock && isReady && (
-            <div className="rounded-xl bg-[#F0B429]/14 border border-[#F0B429]/40 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="rounded-2xl bg-[#FBBF24]/12 border border-[#FBBF24]/35 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-start gap-3">
-                <Volume2 className="w-5 h-5 text-[#F0B429] shrink-0 mt-0.5" />
+                <Volume2 className="w-5 h-5 text-[#FBBF24] shrink-0 mt-0.5" />
                 <div>
-                  <p className="text-sm font-semibold text-[#F1F3F5]">Audio paused by browser</p>
-                  <p className="text-xs text-[#98A2B3] mt-0.5">
+                  <p className="text-sm font-semibold text-[#F5F7FF]">Audio paused by browser</p>
+                  <p className="text-xs text-[#9AA3BA] mt-0.5">
                     Tap resume audio to keep playing in sync after switching apps or locking your screen.
                   </p>
                 </div>
@@ -817,7 +967,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void handleUnlockAndReady()}
-                className="min-h-[44px] px-5 rounded-xl bg-[#F0B429] text-[#0B0D10] text-sm font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                className="min-h-[44px] px-5 rounded-xl bg-[#FBBF24] text-[#050508] text-sm font-semibold whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Resume audio
               </button>
@@ -828,7 +978,6 @@ export default function App() {
           {activeTab === 'play' && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
               <div className="lg:col-span-7 space-y-5">
-                {/* One-tap Instant Play for Host (pick any song -> auto-play on all ready devices) */}
                 {isHost && (
                   <InstantPlayBar
                     roomCode={session.roomCode}
@@ -845,20 +994,19 @@ export default function App() {
                   />
                 )}
 
-                {/* Large mobile-friendly Download & Ready card for Participants */}
                 {!isHost && (
-                  <div className="rounded-2xl bg-[#12151A] border border-[#232830] p-5">
+                  <div className="glass-panel rounded-3xl p-5">
                     {!currentTrack ? (
                       <div className="space-y-3 text-center py-1">
                         <div>
-                          <p className="text-sm font-medium text-[#F1F3F5]">
+                          <p className="text-sm font-semibold text-[#F5F7FF]">
                             {audioNeedsUnlock
                               ? 'Tap Ready once to enable auto-play'
                               : 'Listening for the host'}
                           </p>
-                          <p className="text-xs text-[#98A2B3] mt-1">
+                          <p className="text-xs text-[#9AA3BA] mt-1">
                             {audioNeedsUnlock
-                              ? 'When the host picks a song, this phone will download and play it automatically.'
+                              ? 'When the host selects a song, this phone will download and play it automatically.'
                               : 'Audio is unlocked. Any song the host picks will play here in sync automatically.'}
                           </p>
                         </div>
@@ -866,7 +1014,7 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() => void handleUnlockAndReady()}
-                            className="w-full min-h-[56px] rounded-2xl inline-flex items-center justify-center gap-2.5 text-base font-semibold bg-[#2EC4A0] text-[#0B0D10] hover:bg-[#3AD4AE] transition-all cursor-pointer"
+                            className="w-full min-h-[54px] rounded-2xl inline-flex items-center justify-center gap-2.5 text-base font-semibold bg-[#2DD4BF] text-[#050508] hover:bg-[#5EEAD4] transition-all cursor-pointer"
                           >
                             <CheckCircle2 className="w-5 h-5" />
                             <span>Tap Ready to enable auto-play</span>
@@ -876,26 +1024,28 @@ export default function App() {
                     ) : downloadState === 'downloading' ? (
                       <div className="space-y-2.5">
                         <div className="flex items-center justify-between text-sm">
-                          <span className="inline-flex items-center gap-2 font-medium text-[#F1F3F5]">
-                            <Download className="w-4 h-4 text-[#FF6B35]" />
+                          <span className="inline-flex items-center gap-2 font-medium text-[#F5F7FF]">
+                            <Download className="w-4 h-4 text-[#38BDF8]" />
                             Downloading track…
                           </span>
-                          <span className="font-mono text-[#F1F3F5]">{downloadProgress}%</span>
+                          <span className="font-mono text-[#F5F7FF]">{downloadProgress}%</span>
                         </div>
-                        <div className="h-2 rounded-full bg-[#232830] overflow-hidden">
+                        <div className="h-2 rounded-full bg-white/[0.1] overflow-hidden">
                           <div
-                            className="h-full bg-[#FF6B35] transition-all duration-150"
+                            className="h-full bg-gradient-to-r from-[#8B5CF6] to-[#38BDF8] transition-all duration-150"
                             style={{ width: `${downloadProgress}%` }}
                           />
                         </div>
                       </div>
                     ) : downloadState === 'error' ? (
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                        <p className="text-sm text-[#FCA5A5]">{downloadError || 'Download failed.'}</p>
+                        <p className="text-sm text-[#FECDD3]">
+                          {downloadError || 'Download failed.'}
+                        </p>
                         <button
                           type="button"
                           onClick={() => void downloadCurrentTrack()}
-                          className="min-h-[44px] px-4 rounded-xl bg-[#181C23] border border-[#232830] text-sm font-medium text-[#F1F3F5] cursor-pointer"
+                          className="min-h-[44px] px-4 rounded-xl bg-white/[0.06] border border-white/[0.12] text-sm font-medium text-[#F5F7FF] cursor-pointer"
                         >
                           Retry download
                         </button>
@@ -904,13 +1054,13 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => void handleUnlockAndReady()}
-                        className={`w-full min-h-[60px] rounded-2xl inline-flex items-center justify-center gap-3 text-lg font-semibold transition-all active:scale-[0.99] cursor-pointer ${
+                        className={`w-full min-h-[56px] rounded-2xl inline-flex items-center justify-center gap-2.5 text-base font-semibold transition-all active:scale-[0.99] cursor-pointer ${
                           isReady && !audioNeedsUnlock
-                            ? 'bg-[#2EC4A0]/16 border border-[#2EC4A0]/50 text-[#2EC4A0]'
-                            : 'bg-[#2EC4A0] text-[#0B0D10] hover:bg-[#3AD4AE]'
+                            ? 'bg-[#2DD4BF]/14 border border-[#2DD4BF]/45 text-[#2DD4BF]'
+                            : 'bg-[#2DD4BF] text-[#050508] hover:bg-[#5EEAD4]'
                         }`}
                       >
-                        <CheckCircle2 className="w-6 h-6" />
+                        <CheckCircle2 className="w-5 h-5" />
                         <span>
                           {isReady && !audioNeedsUnlock
                             ? 'Ready for auto-play'
@@ -920,7 +1070,7 @@ export default function App() {
                     )}
 
                     {currentTrack && isReady && !audioNeedsUnlock && (
-                      <p className="text-xs text-[#98A2B3] text-center mt-2.5">
+                      <p className="text-xs text-[#9AA3BA] text-center mt-2.5">
                         {myParticipant?.name || 'This phone'} will automatically play every song the host picks.
                       </p>
                     )}
@@ -951,7 +1101,10 @@ export default function App() {
 
                 <PlaybackControls
                   isHost={isHost}
+                  hostName={hostParticipant?.name}
                   track={currentTrack}
+                  artworkUrl={artworkUrl}
+                  engine={engineRef.current}
                   playback={snapshot.playback}
                   localStatus={localPlaybackStatus}
                   positionSec={positionSec}
@@ -1046,11 +1199,25 @@ export default function App() {
         </main>
       )}
 
-      {/* Mobile bottom thumb navigation bar (60px height — keeps total sticky chrome well under 15% of 844px) */}
+      {/* Animated friend-joined celebration toast */}
+      {joinedToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-20 md:bottom-6 left-1/2 -translate-x-1/2 z-50 animate-toast-pop"
+        >
+          <div className="glass-panel rounded-2xl px-4 py-2.5 flex items-center gap-2.5 border border-[#2DD4BF]/40 shadow-[0_12px_40px_-10px_rgba(45,212,191,0.45)] whitespace-nowrap">
+            <Sparkles className="w-4 h-4 text-[#2DD4BF]" />
+            <span className="text-sm font-medium text-[#F5F7FF]">{joinedToast}</span>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile bottom thumb navigation bar */}
       {session && snapshot && (
         <nav
           aria-label="Mobile room navigation"
-          className="md:hidden fixed bottom-0 left-0 right-0 z-30 h-[60px] pb-safe bg-[#0B0D10]/95 backdrop-blur-md border-t border-[#232830] grid grid-cols-4"
+          className="md:hidden fixed bottom-0 left-0 right-0 z-30 h-[62px] pb-safe bg-[#050508]/92 backdrop-blur-xl border-t border-white/[0.08] grid grid-cols-4"
         >
           {([
             ['play', 'Play', Disc3],
@@ -1065,7 +1232,7 @@ export default function App() {
                 type="button"
                 onClick={() => setActiveTab(tab)}
                 className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
-                  active ? 'text-[#FF6B35]' : 'text-[#98A2B3]'
+                  active ? 'text-[#C4B5FD]' : 'text-[#9AA3BA]'
                 }`}
               >
                 <Icon className="w-5 h-5" />

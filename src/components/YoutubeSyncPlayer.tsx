@@ -90,7 +90,7 @@ interface YoutubeSyncPlayerProps {
   onTimeUpdate?: (positionSec: number, durationSec: number) => void;
 }
 
-const YT_DRIFT_RESEEK_MS = 450; // Coarse threshold avoids constant iframe re-buffering
+const YT_DRIFT_RESEEK_MS = 450;
 
 export function YoutubeSyncPlayer({
   videoId,
@@ -162,7 +162,6 @@ export function YoutubeSyncPlayer({
       return;
     }
 
-    // Playing or scheduled: respect NTP future start time + per-device delay
     const targetClientMs =
       serverTimeToClientTime(pb.anchorServerMs, offsetRef.current) + delayRef.current;
     const waitMs = targetClientMs - nowClient;
@@ -198,7 +197,6 @@ export function YoutubeSyncPlayer({
     }
   };
 
-  // Load API and mount player once
   useEffect(() => {
     let cancelled = false;
     setPlayerError(null);
@@ -210,7 +208,6 @@ export function YoutubeSyncPlayer({
         const w = window as YoutubeWindow;
         if (!w.YT?.Player) return;
 
-        // Replace existing player cleanly
         if (playerRef.current) {
           try {
             playerRef.current.destroy();
@@ -258,7 +255,6 @@ export function YoutubeSyncPlayer({
                 setNeedsTapHint(false);
                 statusCbRef.current?.('playing', measuredDriftMs);
               } else if (e.data === YT.PAUSED) {
-                // If room says playing and phone paused/blocked autoplay, prompt user gently
                 if (playbackRef.current.status === 'playing') {
                   setNeedsTapHint(true);
                 } else {
@@ -307,7 +303,6 @@ export function YoutubeSyncPlayer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [videoId]);
 
-  // React to remote playback commands (play/pause/seek/delay change)
   useEffect(() => {
     if (!playerReady || !playerRef.current || mountedVideoIdRef.current !== videoId) return;
     applyCommand(playerRef.current, playback);
@@ -322,7 +317,6 @@ export function YoutubeSyncPlayer({
     deviceDelayMs,
   ]);
 
-  // Sync local volume slider
   useEffect(() => {
     if (!playerReady || !playerRef.current) return;
     try {
@@ -332,7 +326,6 @@ export function YoutubeSyncPlayer({
     }
   }, [playerReady, volume]);
 
-  // Position reporter + coarse drift correction loop
   useEffect(() => {
     if (!playerReady) return;
     let tickCount = 0;
@@ -347,7 +340,6 @@ export function YoutubeSyncPlayer({
         const durSec = player.getDuration() || 0;
         timeCbRef.current?.(curSec, durSec);
 
-        // Drift check every ~2.5s while playing (coarse seekTo only to prevent stutter)
         if (tickCount % 5 === 0 && playbackRef.current.status === 'playing') {
           const effectiveServerNow = clientTimeToServerTime(
             performance.now() - delayRef.current,
@@ -374,41 +366,41 @@ export function YoutubeSyncPlayer({
   }, [playerReady]);
 
   return (
-    <div className="rounded-2xl bg-[#12151A] border border-[#232830] overflow-hidden">
-      <div className="relative w-full aspect-video bg-[#0B0D10]">
+    <div className="glass-panel rounded-3xl overflow-hidden">
+      <div className="relative w-full aspect-video bg-[#050508]">
         <div
           ref={containerRef}
           className="absolute inset-0 w-full h-full [&_iframe]:block [&_iframe]:w-full [&_iframe]:h-full [&_iframe]:border-0"
         />
 
         {!playerReady && !playerError && (
-          <div className="absolute inset-0 flex items-center justify-center bg-[#0B0D10] text-sm text-[#98A2B3]">
+          <div className="absolute inset-0 flex items-center justify-center bg-[#050508] text-sm text-[#9AA3BA]">
             Loading YouTube player…
           </div>
         )}
 
         {playerError && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#0B0D10] p-6 text-center gap-2">
-            <AlertCircle className="w-6 h-6 text-[#F05A5A]" />
-            <p className="text-sm font-medium text-[#FCA5A5] max-w-sm">{playerError}</p>
+          <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#050508] p-6 text-center gap-2">
+            <AlertCircle className="w-6 h-6 text-[#FB7185]" />
+            <p className="text-sm font-medium text-[#FECDD3] max-w-sm">{playerError}</p>
           </div>
         )}
       </div>
 
-      <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[#98A2B3] border-t border-[#232830]">
+      <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[#9AA3BA] border-t border-white/[0.08]">
         <div className="flex items-center gap-2">
-          <Volume2 className="w-3.5 h-3.5 text-[#FF6B35] shrink-0" />
+          <Volume2 className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
           <span>
             YouTube Link Sync (~100–500 ms typical · ads or buffering may shift devices)
           </span>
         </div>
-        <span className="font-mono text-[#F1F3F5] shrink-0">
+        <span className="font-mono text-[#F5F7FF] shrink-0">
           Drift {formatSignedMs(measuredDriftMs)}
         </span>
       </div>
 
       {needsTapHint && (
-        <div className="px-4 py-2.5 bg-[#F0B429]/12 border-t border-[#F0B429]/30 text-xs text-[#FDE68A]">
+        <div className="px-4 py-2.5 bg-[#FBBF24]/12 border-t border-[#FBBF24]/30 text-xs text-[#FDE68A]">
           Tap Play inside the YouTube video once if your phone blocked autoplay.
         </div>
       )}

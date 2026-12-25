@@ -13,8 +13,8 @@ interface InstantPlayBarProps {
 
 /**
  * Dual-mode Instant Play bar on the Host Playback screen:
- * 1) YouTube / YouTube Music Link Sync (paste URL -> play on every device)
- * 2) Local MP3/WAV Instant Play (ultra-tight Web Audio API sync)
+ * 1) Local MP3 / WAV file from phone storage (tight Web Audio API sync + ID3 artwork)
+ * 2) YouTube / YouTube Music Link Sync (paste URL -> synced iframe player)
  */
 export function InstantPlayBar({
   roomCode,
@@ -23,7 +23,7 @@ export function InstantPlayBar({
   onStarted,
   onError,
 }: InstantPlayBarProps) {
-  const [mode, setMode] = useState<'youtube' | 'file'>('youtube');
+  const [mode, setMode] = useState<'file' | 'youtube'>('file');
   const [ytUrl, setYtUrl] = useState('');
   const [ytSubmitting, setYtSubmitting] = useState(false);
 
@@ -166,25 +166,14 @@ export function InstantPlayBar({
   const isBusy = uploadProgress !== null;
 
   return (
-    <div className="rounded-2xl bg-[#12151A] border border-[#232830] p-4 sm:p-5 space-y-3.5">
+    <div className="glass-panel rounded-3xl p-4 sm:p-5 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h3 className="text-sm font-semibold text-[#F1F3F5]">Instant play</h3>
+        <h3 className="text-sm font-semibold text-[#F5F7FF]">Share music</h3>
 
-        <div className="inline-flex items-center p-1 rounded-xl bg-[#0B0D10] gap-1" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'youtube'}
-            onClick={() => setMode('youtube')}
-            className={`min-h-[36px] px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              mode === 'youtube'
-                ? 'bg-[#181C23] text-[#F1F3F5]'
-                : 'text-[#98A2B3] hover:text-[#F1F3F5]'
-            }`}
-          >
-            <Youtube className="w-3.5 h-3.5" />
-            <span>YouTube link</span>
-          </button>
+        <div
+          className="inline-flex items-center p-1 rounded-xl bg-black/45 border border-white/[0.06] gap-1"
+          role="tablist"
+        >
           <button
             type="button"
             role="tab"
@@ -192,17 +181,84 @@ export function InstantPlayBar({
             onClick={() => setMode('file')}
             className={`min-h-[36px] px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               mode === 'file'
-                ? 'bg-[#181C23] text-[#F1F3F5]'
-                : 'text-[#98A2B3] hover:text-[#F1F3F5]'
+                ? 'bg-[#1D2133] text-[#F5F7FF] border border-white/10'
+                : 'text-[#9AA3BA] hover:text-[#F5F7FF]'
             }`}
           >
-            <FolderOpen className="w-3.5 h-3.5" />
+            <FolderOpen className="w-3.5 h-3.5 text-[#8B5CF6]" />
             <span>MP3 / WAV file</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'youtube'}
+            onClick={() => setMode('youtube')}
+            className={`min-h-[36px] px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              mode === 'youtube'
+                ? 'bg-[#1D2133] text-[#F5F7FF] border border-white/10'
+                : 'text-[#9AA3BA] hover:text-[#F5F7FF]'
+            }`}
+          >
+            <Youtube className="w-3.5 h-3.5 text-[#38BDF8]" />
+            <span>YouTube link</span>
           </button>
         </div>
       </div>
 
-      {mode === 'youtube' ? (
+      {mode === 'file' ? (
+        <div className="space-y-3">
+          <input
+            ref={inputRef}
+            type="file"
+            accept=".mp3,.wav,audio/mpeg,audio/wav"
+            className="hidden"
+            onChange={(e) => void handleFileSelected(e.target.files?.[0])}
+          />
+
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <p className="text-xs text-[#9AA3BA] leading-relaxed">
+              Select an MP3 or WAV from your phone. Embedded title, artist, and artwork are shared
+              securely with every connected device and played in tight sync.
+            </p>
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => {
+                onBeforePick();
+                inputRef.current?.click();
+              }}
+              className="btn-neon-primary min-h-[48px] px-5 rounded-2xl text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {isBusy ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Uploading {uploadProgress}%</span>
+                </>
+              ) : (
+                <>
+                  <FolderOpen className="w-4 h-4" />
+                  <span>Pick &amp; play song</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          {isBusy && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs text-[#9AA3BA]">
+                <span className="truncate pr-2">{fileName}</span>
+                <span className="font-mono shrink-0 tabular-nums">{uploadProgress}%</span>
+              </div>
+              <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-[#8B5CF6] to-[#38BDF8] transition-all duration-150"
+                  style={{ width: `${uploadProgress}%` }}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
         <form onSubmit={(e) => void handleYoutubeSubmit(e)} className="space-y-2.5">
           <div className="flex flex-col sm:flex-row gap-2.5">
             <label htmlFor="instant-yt-url" className="sr-only">
@@ -218,12 +274,12 @@ export function InstantPlayBar({
               value={ytUrl}
               onChange={(e) => setYtUrl(e.target.value)}
               placeholder="Paste YouTube or YouTube Music link…"
-              className="flex-1 min-w-0 min-h-[48px] rounded-xl bg-[#0B0D10] border border-[#232830] px-4 text-sm text-[#F1F3F5] placeholder:text-[#667085] focus:border-[#FF6B35] focus:outline-none"
+              className="flex-1 min-w-0 min-h-[48px] rounded-2xl bg-black/45 border border-white/10 px-4 text-sm text-[#F5F7FF] placeholder:text-[#64748B] focus:border-[#38BDF8] focus:outline-none transition-colors"
             />
             <button
               type="submit"
               disabled={ytSubmitting || !ytUrl.trim()}
-              className="min-h-[48px] px-5 rounded-xl bg-[#FF6B35] text-[#0B0D10] text-sm font-semibold inline-flex items-center justify-center gap-2 hover:bg-[#FF8052] active:scale-[0.98] disabled:opacity-50 transition-all whitespace-nowrap shrink-0 cursor-pointer"
+              className="btn-neon-primary min-h-[48px] px-5 rounded-2xl text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
             >
               {ytSubmitting ? (
                 <>
@@ -238,62 +294,11 @@ export function InstantPlayBar({
               )}
             </button>
           </div>
-          <p className="text-[11px] text-[#667085] leading-relaxed">
-            Opens the synced YouTube player on every connected phone (~100–500 ms typical). For tight &lt;50 ms sync with no ads, use the MP3 / WAV tab.
+          <p className="text-[11px] text-[#9AA3BA] leading-relaxed">
+            Syncs YouTube playback across connected phones (~100–500 ms typical). For tight
+            &lt;50 ms sync with zero ads, use MP3 / WAV files.
           </p>
         </form>
-      ) : (
-        <div className="space-y-2.5">
-          <input
-            ref={inputRef}
-            type="file"
-            accept=".mp3,.wav,audio/mpeg,audio/wav"
-            className="hidden"
-            onChange={(e) => void handleFileSelected(e.target.files?.[0])}
-          />
-
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <p className="text-xs text-[#98A2B3] leading-relaxed">
-              Pick an MP3 or WAV from your phone and it starts on every ready device automatically.
-            </p>
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={() => {
-                onBeforePick();
-                inputRef.current?.click();
-              }}
-              className="min-h-[48px] px-5 rounded-xl bg-[#FF6B35] text-[#0B0D10] text-sm font-semibold inline-flex items-center justify-center gap-2 hover:bg-[#FF8052] active:scale-[0.98] disabled:opacity-60 transition-all whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {isBusy ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Sending {uploadProgress}%</span>
-                </>
-              ) : (
-                <>
-                  <FolderOpen className="w-4 h-4" />
-                  <span>Pick & play song</span>
-                </>
-              )}
-            </button>
-          </div>
-
-          {isBusy && (
-            <div>
-              <div className="flex items-center justify-between text-xs text-[#98A2B3] mb-1">
-                <span className="truncate pr-2">{fileName}</span>
-                <span className="font-mono shrink-0">{uploadProgress}%</span>
-              </div>
-              <div className="h-1.5 rounded-full bg-[#232830] overflow-hidden">
-                <div
-                  className="h-full bg-[#FF6B35] transition-all duration-150"
-                  style={{ width: `${uploadProgress}%` }}
-                />
-              </div>
-            </div>
-          )}
-        </div>
       )}
     </div>
   );

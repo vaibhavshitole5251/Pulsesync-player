@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, Music2, Plus, Trash2, Upload } from 'lucide-react';
+import { ArrowDown, ArrowUp, Music2, Plus, Trash2, Upload, Youtube } from 'lucide-react';
 import {
   MAX_FILE_SIZE_BYTES,
   MAX_TRACK_DURATION_SEC,
@@ -64,13 +64,17 @@ export function PlaylistPanel({
       return;
     }
     if (file.size > MAX_FILE_SIZE_BYTES) {
-      onError(`File is too large. Maximum size is ${Math.round(MAX_FILE_SIZE_BYTES / (1024 * 1024))} MB.`);
+      onError(
+        `File is too large. Maximum size is ${Math.round(MAX_FILE_SIZE_BYTES / (1024 * 1024))} MB.`
+      );
       return;
     }
 
     const durationSec = await probeDuration(file);
     if (durationSec !== null && durationSec > MAX_TRACK_DURATION_SEC) {
-      onError(`Track exceeds the ${Math.round(MAX_TRACK_DURATION_SEC / 60)}-minute duration limit.`);
+      onError(
+        `Track exceeds the ${Math.round(MAX_TRACK_DURATION_SEC / 60)}-minute duration limit.`
+      );
       return;
     }
 
@@ -166,15 +170,17 @@ export function PlaylistPanel({
     : 0;
 
   return (
-    <div className="rounded-2xl bg-[#12151A] border border-[#232830] p-5 space-y-5">
-      <div className="flex flex-wrap items-baseline justify-between gap-2 pb-4 border-b border-[#232830]">
-        <h3 className="text-base font-semibold text-[#F1F3F5]">Playlist</h3>
-        <p className="text-xs text-[#98A2B3] tabular-nums">
+    <div className="glass-panel rounded-3xl p-5 sm:p-6 space-y-5">
+      <div className="flex flex-wrap items-baseline justify-between gap-2 pb-4 border-b border-white/[0.08]">
+        <h3 className="text-lg font-semibold text-[#F5F7FF]">Queue & Uploads</h3>
+        <p className="text-xs text-[#9AA3BA] tabular-nums">
           {playlist.length} {playlist.length === 1 ? 'track' : 'tracks'}
           {currentTrack && connected.length > 0 && (
             <>
               <span aria-hidden="true" className="mx-1.5">·</span>
-              {downloadedCurrent}/{connected.length} downloaded current
+              <span className="text-[#2DD4BF]">
+                {downloadedCurrent}/{connected.length} ready
+              </span>
             </>
           )}
         </p>
@@ -193,10 +199,10 @@ export function PlaylistPanel({
               setIsDragging(false);
               void handleFiles(e.dataTransfer.files);
             }}
-            className={`rounded-xl border border-dashed p-5 text-center transition-colors ${
+            className={`rounded-2xl border border-dashed p-5 sm:p-6 text-center transition-colors ${
               isDragging
-                ? 'border-[#FF6B35] bg-[#FF6B35]/10'
-                : 'border-[#303744] bg-[#0E1115]'
+                ? 'border-[#8B5CF6] bg-[#8B5CF6]/12'
+                : 'border-white/[0.14] bg-white/[0.025]'
             }`}
           >
             <input
@@ -207,33 +213,35 @@ export function PlaylistPanel({
               className="hidden"
               onChange={(e) => void handleFiles(e.target.files)}
             />
-            <Upload className="w-5 h-5 mx-auto text-[#98A2B3]" />
-            <p className="text-sm font-medium text-[#F1F3F5] mt-2">
-              Upload MP3 or WAV tracks
+            <div className="w-11 h-11 mx-auto rounded-2xl bg-[#8B5CF6]/15 border border-[#8B5CF6]/30 flex items-center justify-center text-[#C4B5FD]">
+              <Upload className="w-5 h-5" />
+            </div>
+            <p className="text-sm font-semibold text-[#F5F7FF] mt-3">
+              Upload MP3 or WAV from your phone or computer
             </p>
-            <p className="text-xs text-[#98A2B3] mt-1">
+            <p className="text-xs text-[#9AA3BA] mt-1">
               Up to {Math.round(MAX_FILE_SIZE_BYTES / (1024 * 1024))} MB and{' '}
-              {Math.round(MAX_TRACK_DURATION_SEC / 60)} min per track · deleted when room closes
+              {Math.round(MAX_TRACK_DURATION_SEC / 60)} min per track · ID3 artwork extracted automatically
             </p>
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
               disabled={uploadProgress !== null}
-              className="mt-4 min-h-[44px] inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-[#181C23] border border-[#232830] text-sm font-medium text-[#F1F3F5] hover:border-[#FF6B35] disabled:opacity-50 transition-colors cursor-pointer"
+              className="mt-4 min-h-[44px] inline-flex items-center gap-2 px-5 py-2 rounded-xl btn-neon-primary text-sm font-semibold disabled:opacity-50 cursor-pointer"
             >
               <Plus className="w-4 h-4" />
               <span>Choose audio files</span>
             </button>
 
             {uploadProgress !== null && (
-              <div className="mt-4 text-left">
-                <div className="flex items-center justify-between text-xs text-[#98A2B3] mb-1.5">
+              <div className="mt-4 text-left max-w-md mx-auto">
+                <div className="flex items-center justify-between text-xs text-[#9AA3BA] mb-1.5">
                   <span className="truncate">{uploadingName}</span>
-                  <span className="font-mono">{uploadProgress}%</span>
+                  <span className="font-mono text-[#F5F7FF]">{uploadProgress}%</span>
                 </div>
-                <div className="h-1.5 rounded-full bg-[#232830] overflow-hidden">
+                <div className="h-1.5 rounded-full bg-white/[0.1] overflow-hidden">
                   <div
-                    className="h-full bg-[#FF6B35] transition-all duration-150"
+                    className="h-full bg-gradient-to-r from-[#8B5CF6] to-[#38BDF8] transition-all duration-150"
                     style={{ width: `${uploadProgress}%` }}
                   />
                 </div>
@@ -241,9 +249,8 @@ export function PlaylistPanel({
             )}
           </div>
 
-          {/* Instant test tracks so users can test multi-phone sync without finding an MP3 */}
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs text-[#98A2B3] mr-1">Quick test tracks:</span>
+            <span className="text-xs text-[#9AA3BA] mr-1">Quick test tracks:</span>
             {([
               ['groove', 'Demo groove (12s)'],
               ['pulse', 'Click track (10s)'],
@@ -254,7 +261,7 @@ export function PlaylistPanel({
                 type="button"
                 disabled={addingDemo !== null}
                 onClick={() => void handleAddDemo(preset)}
-                className="min-h-[40px] px-3 py-1.5 rounded-lg bg-[#181C23] border border-[#232830] text-xs font-medium text-[#F1F3F5] hover:border-[#3A424F] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-white/[0.04] border border-white/[0.09] text-xs font-medium text-[#F5F7FF] hover:border-[#38BDF8]/50 hover:bg-[#38BDF8]/10 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 {addingDemo === preset ? 'Adding…' : label}
               </button>
@@ -264,23 +271,25 @@ export function PlaylistPanel({
       )}
 
       {playlist.length === 0 ? (
-        <div className="py-8 text-center">
-          <Music2 className="w-7 h-7 mx-auto text-[#4B5563]" />
-          <p className="text-sm text-[#98A2B3] mt-2">
+        <div className="py-10 text-center">
+          <div className="w-12 h-12 mx-auto rounded-2xl bg-white/[0.04] border border-white/[0.07] flex items-center justify-center text-[#6B7280]">
+            <Music2 className="w-6 h-6" />
+          </div>
+          <p className="text-sm text-[#9AA3BA] mt-3 max-w-xs mx-auto">
             {isHost
               ? 'No tracks yet. Upload an MP3/WAV or add a quick test track above.'
               : 'Waiting for the host to add music to the room.'}
           </p>
         </div>
       ) : (
-        <ul className="divide-y divide-[#232830]">
+        <ul className="divide-y divide-white/[0.07]">
           {playlist.map((track, idx) => {
             const isActive = idx === currentTrackIndex;
             return (
               <li
                 key={track.id}
-                className={`py-3 flex items-center justify-between gap-3 ${
-                  isActive ? 'text-[#F1F3F5]' : 'text-[#98A2B3]'
+                className={`py-3 flex items-center justify-between gap-3 transition-colors ${
+                  isActive ? 'text-[#F5F7FF]' : 'text-[#9AA3BA]'
                 }`}
               >
                 <button
@@ -288,42 +297,55 @@ export function PlaylistPanel({
                   disabled={!isHost}
                   onClick={() => isHost && onSelectTrack(track.id)}
                   className={`min-w-0 flex-1 text-left flex items-center gap-3 min-h-[44px] ${
-                    isHost ? 'cursor-pointer hover:text-[#F1F3F5]' : 'cursor-default'
+                    isHost ? 'cursor-pointer hover:text-[#F5F7FF]' : 'cursor-default'
                   }`}
                 >
                   <span
-                    className={`font-mono text-xs w-6 text-center shrink-0 ${
-                      isActive ? 'text-[#FF6B35] font-semibold' : 'text-[#667085]'
+                    className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 font-mono text-xs ${
+                      isActive
+                        ? 'bg-gradient-to-br from-[#8B5CF6]/30 to-[#38BDF8]/25 border border-[#8B5CF6]/45 text-[#F5F7FF] font-semibold'
+                        : 'bg-white/[0.04] border border-white/[0.06] text-[#9AA3BA]'
                     }`}
                   >
-                    {String(idx + 1).padStart(2, '0')}
+                    {track.format === 'youtube' ? (
+                      <Youtube className="w-4 h-4 text-[#FB7185]" />
+                    ) : (
+                      String(idx + 1).padStart(2, '0')
+                    )}
                   </span>
+
                   <div className="min-w-0 flex-1">
                     <p
                       className={`text-sm font-medium truncate ${
-                        isActive ? 'text-[#FF6B35]' : 'text-[#F1F3F5]'
+                        isActive ? 'text-[#C4B5FD]' : 'text-[#F5F7FF]'
                       }`}
                     >
                       {track.title}
                     </p>
-                    <p className="text-xs text-[#98A2B3] font-mono mt-0.5 truncate">
-                      {track.format === 'youtube' ? 'YOUTUBE' : track.format.toUpperCase()}
+                    <p className="text-xs text-[#9AA3BA] mt-0.5 truncate">
+                      {track.artist ? (
+                        <>
+                          <span className="text-[#CBD5E1]">{track.artist}</span>
+                          <span aria-hidden="true" className="mx-1.5">·</span>
+                        </>
+                      ) : null}
+                      <span className="font-mono uppercase">{track.format}</span>
                       {track.format !== 'youtube' && (
                         <>
                           <span aria-hidden="true" className="mx-1.5">·</span>
-                          {formatBytes(track.sizeBytes)}
+                          <span className="font-mono">{formatBytes(track.sizeBytes)}</span>
                         </>
                       )}
                       {track.durationSec !== null && (
                         <>
                           <span aria-hidden="true" className="mx-1.5">·</span>
-                          {formatTimeSec(track.durationSec)}
+                          <span className="font-mono">{formatTimeSec(track.durationSec)}</span>
                         </>
                       )}
                       {isActive && (
                         <>
                           <span aria-hidden="true" className="mx-1.5">·</span>
-                          <span className="font-sans text-[#FF6B35]">Selected</span>
+                          <span className="text-[#38BDF8] font-medium">Playing next / Active</span>
                         </>
                       )}
                     </p>
@@ -331,13 +353,13 @@ export function PlaylistPanel({
                 </button>
 
                 {isHost && (
-                  <div className="flex items-center gap-1 shrink-0">
+                  <div className="flex items-center gap-0.5 shrink-0">
                     <button
                       type="button"
                       onClick={() => onMoveTrack(track.id, 'up')}
                       disabled={idx === 0}
                       aria-label={`Move ${track.title} up`}
-                      className="min-h-[44px] min-w-[40px] inline-flex items-center justify-center rounded-lg text-[#98A2B3] hover:text-[#F1F3F5] disabled:opacity-30 cursor-pointer disabled:cursor-default"
+                      className="min-h-[44px] min-w-[38px] inline-flex items-center justify-center rounded-xl text-[#9AA3BA] hover:text-[#F5F7FF] hover:bg-white/[0.06] disabled:opacity-30 cursor-pointer disabled:cursor-default"
                     >
                       <ArrowUp className="w-4 h-4" />
                     </button>
@@ -346,7 +368,7 @@ export function PlaylistPanel({
                       onClick={() => onMoveTrack(track.id, 'down')}
                       disabled={idx === playlist.length - 1}
                       aria-label={`Move ${track.title} down`}
-                      className="min-h-[44px] min-w-[40px] inline-flex items-center justify-center rounded-lg text-[#98A2B3] hover:text-[#F1F3F5] disabled:opacity-30 cursor-pointer disabled:cursor-default"
+                      className="min-h-[44px] min-w-[38px] inline-flex items-center justify-center rounded-xl text-[#9AA3BA] hover:text-[#F5F7FF] hover:bg-white/[0.06] disabled:opacity-30 cursor-pointer disabled:cursor-default"
                     >
                       <ArrowDown className="w-4 h-4" />
                     </button>
@@ -354,7 +376,7 @@ export function PlaylistPanel({
                       type="button"
                       onClick={() => onRemoveTrack(track.id)}
                       aria-label={`Remove ${track.title}`}
-                      className="min-h-[44px] min-w-[40px] inline-flex items-center justify-center rounded-lg text-[#98A2B3] hover:text-[#F05A5A] cursor-pointer"
+                      className="min-h-[44px] min-w-[38px] inline-flex items-center justify-center rounded-xl text-[#9AA3BA] hover:text-[#FB7185] hover:bg-[#FB7185]/10 cursor-pointer"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>

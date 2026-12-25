@@ -1,4 +1,5 @@
-import { Activity, Bell, RefreshCw, ShieldAlert } from 'lucide-react';
+import { Activity, Bell, RefreshCw, ShieldAlert, Smartphone } from 'lucide-react';
+import { getWebCaptureCapability } from '../../shared/nativeAudioCaptureBridge';
 import type { AudioDiagnostics } from '../lib/audioEngine';
 import type { SyncTelemetry } from '../lib/wsClient';
 import {
@@ -30,18 +31,16 @@ export function DiagnosticsPanel({
   onToggleWakeLock,
 }: DiagnosticsPanelProps) {
   const est = telemetry.estimate;
-  const maxRtt = Math.max(
-    40,
-    ...telemetry.recentSamples.map((s) => s.rttMs)
-  );
+  const maxRtt = Math.max(40, ...telemetry.recentSamples.map((s) => s.rttMs));
+  const captureCapability = getWebCaptureCapability();
 
   return (
     <div className="space-y-5">
-      <div className="rounded-2xl bg-[#12151A] border border-[#232830] p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#232830]">
+      <div className="glass-panel rounded-3xl p-5 sm:p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-white/[0.08]">
           <div>
-            <h3 className="text-base font-semibold text-[#F1F3F5]">Clock synchronization</h3>
-            <p className="text-xs text-[#98A2B3] mt-0.5">
+            <h3 className="text-lg font-semibold text-[#F5F7FF]">Clock synchronization</h3>
+            <p className="text-xs text-[#9AA3BA] mt-0.5">
               NTP-style offset from monotonic browser timestamps — ignores wall-clock drift.
             </p>
           </div>
@@ -51,7 +50,7 @@ export function DiagnosticsPanel({
               type="button"
               onClick={onSyncNow}
               disabled={telemetry.isBursting}
-              className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#181C23] border border-[#232830] text-sm font-medium text-[#F1F3F5] hover:border-[#3A424F] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white/[0.05] border border-white/[0.1] text-sm font-medium text-[#F5F7FF] hover:border-[#38BDF8]/50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RefreshCw className={`w-4 h-4 ${telemetry.isBursting ? 'animate-spin' : ''}`} />
               <span>{telemetry.isBursting ? 'Sampling…' : 'Sync now'}</span>
@@ -61,7 +60,7 @@ export function DiagnosticsPanel({
               <button
                 type="button"
                 onClick={onScheduleBeep}
-                className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#FF6B35] text-sm font-semibold text-[#0B0D10] hover:bg-[#FF8052] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 rounded-xl btn-neon-primary text-sm font-semibold whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Bell className="w-4 h-4" />
                 <span>
@@ -74,31 +73,30 @@ export function DiagnosticsPanel({
           </div>
         </div>
 
-        {/* Metrics grid */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 py-5 border-b border-[#232830]">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 py-5 border-b border-white/[0.08]">
           <div>
-            <p className="text-xs text-[#98A2B3]">Clock offset</p>
-            <p className="font-mono text-xl font-semibold text-[#F1F3F5] mt-1">
+            <p className="text-xs text-[#9AA3BA]">Clock offset</p>
+            <p className="font-mono text-xl font-semibold text-[#F5F7FF] mt-1">
               {est ? formatSignedMs(est.offsetMs, 1) : '—'}
             </p>
           </div>
           <div>
-            <p className="text-xs text-[#98A2B3]">Round-trip (RTT)</p>
-            <p className="font-mono text-xl font-semibold text-[#F1F3F5] mt-1">
+            <p className="text-xs text-[#9AA3BA]">Round-trip (RTT)</p>
+            <p className="font-mono text-xl font-semibold text-[#F5F7FF] mt-1">
               {est ? formatMs(est.rttMs, 1) : '—'}
             </p>
           </div>
           <div>
-            <p className="text-xs text-[#98A2B3]">Jitter (MAD)</p>
-            <p className="font-mono text-xl font-semibold text-[#F1F3F5] mt-1">
+            <p className="text-xs text-[#9AA3BA]">Jitter (MAD)</p>
+            <p className="font-mono text-xl font-semibold text-[#F5F7FF] mt-1">
               {est ? formatMs(est.jitterMs, 1) : '—'}
             </p>
           </div>
           <div>
-            <p className="text-xs text-[#98A2B3]">Quality</p>
+            <p className="text-xs text-[#9AA3BA]">Quality</p>
             <p
               className={`font-display text-xl font-semibold mt-1 ${
-                est ? syncQualityTextClass(est.quality) : 'text-[#98A2B3]'
+                est ? syncQualityTextClass(est.quality) : 'text-[#9AA3BA]'
               }`}
             >
               {est ? syncQualityLabel(est.quality) : 'Measuring'}
@@ -106,17 +104,16 @@ export function DiagnosticsPanel({
           </div>
         </div>
 
-        {/* RTT sample sparkline */}
         <div className="pt-4">
-          <div className="flex items-center justify-between text-xs text-[#98A2B3] mb-2">
+          <div className="flex items-center justify-between text-xs text-[#9AA3BA] mb-2">
             <span>Recent ping samples ({telemetry.recentSamples.length})</span>
             <span className="font-mono">
               {est ? `Using best ${est.usedSampleCount}/${est.sampleCount}` : 'Collecting…'}
             </span>
           </div>
-          <div className="h-14 flex items-end gap-1.5 rounded-lg bg-[#0E1115] p-2">
+          <div className="h-14 flex items-end gap-1.5 rounded-2xl bg-black/40 border border-white/[0.06] p-2.5">
             {telemetry.recentSamples.length === 0 ? (
-              <span className="text-xs text-[#667085] m-auto">Waiting for WebSocket pings…</span>
+              <span className="text-xs text-[#6B7280] m-auto">Waiting for WebSocket pings…</span>
             ) : (
               telemetry.recentSamples.map((s) => {
                 const heightPct = Math.max(12, Math.min(100, (s.rttMs / maxRtt) * 100));
@@ -125,7 +122,11 @@ export function DiagnosticsPanel({
                   <div
                     key={s.seq}
                     title={`RTT ${s.rttMs.toFixed(1)} ms · Offset ${s.offsetMs.toFixed(1)} ms`}
-                    className={`flex-1 rounded-sm ${isLow ? 'bg-[#2EC4A0]' : 'bg-[#3A424F]'}`}
+                    className={`flex-1 rounded-sm ${
+                      isLow
+                        ? 'bg-gradient-to-t from-[#8B5CF6] to-[#38BDF8]'
+                        : 'bg-white/[0.18]'
+                    }`}
                     style={{ height: `${heightPct}%` }}
                   />
                 );
@@ -135,20 +136,19 @@ export function DiagnosticsPanel({
         </div>
       </div>
 
-      {/* Audio Engine & Drift Diagnostics */}
-      <div className="rounded-2xl bg-[#12151A] border border-[#232830] p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#232830]">
-          <div className="flex items-center gap-2">
-            <Activity className="w-4 h-4 text-[#FF6B35]" />
-            <h3 className="text-base font-semibold text-[#F1F3F5]">Web Audio & drift engine</h3>
+      <div className="glass-panel rounded-3xl p-5 sm:p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-white/[0.08]">
+          <div className="flex items-center gap-2.5">
+            <Activity className="w-4 h-4 text-[#38BDF8]" />
+            <h3 className="text-base font-semibold text-[#F5F7FF]">Web Audio & drift engine</h3>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {audioDiag.contextState !== 'running' && (
               <button
                 type="button"
                 onClick={onUnlockAudio}
-                className="min-h-[40px] px-3 py-1.5 rounded-lg bg-[#2EC4A0] text-[#0B0D10] text-xs font-semibold cursor-pointer"
+                className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-[#2DD4BF] text-[#050508] text-xs font-semibold cursor-pointer"
               >
                 Enable audio
               </button>
@@ -157,7 +157,7 @@ export function DiagnosticsPanel({
               <button
                 type="button"
                 onClick={onToggleWakeLock}
-                className="min-h-[40px] px-3 py-1.5 rounded-lg bg-[#181C23] border border-[#232830] text-xs font-medium text-[#F1F3F5] hover:border-[#3A424F] cursor-pointer"
+                className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-white/[0.05] border border-white/[0.1] text-xs font-medium text-[#F5F7FF] hover:border-[#8B5CF6]/50 cursor-pointer"
               >
                 {audioDiag.wakeLockActive ? 'Release wake lock' : 'Keep screen awake'}
               </button>
@@ -167,61 +167,84 @@ export function DiagnosticsPanel({
 
         <dl className="grid grid-cols-2 sm:grid-cols-3 gap-y-4 gap-x-6 pt-4 text-sm">
           <div>
-            <dt className="text-xs text-[#98A2B3]">AudioContext</dt>
-            <dd className="font-mono text-[#F1F3F5] mt-0.5 capitalize">
+            <dt className="text-xs text-[#9AA3BA]">AudioContext</dt>
+            <dd className="font-mono text-[#F5F7FF] mt-0.5 capitalize">
               {audioDiag.contextState}
             </dd>
           </div>
           <div>
-            <dt className="text-xs text-[#98A2B3]">Measured drift</dt>
-            <dd className="font-mono text-[#F1F3F5] mt-0.5">
+            <dt className="text-xs text-[#9AA3BA]">Measured drift</dt>
+            <dd className="font-mono text-[#F5F7FF] mt-0.5">
               {formatSignedMs(audioDiag.lastDriftMs, 1)}
             </dd>
           </div>
           <div>
-            <dt className="text-xs text-[#98A2B3]">Playback rate</dt>
-            <dd className="font-mono text-[#F1F3F5] mt-0.5">
+            <dt className="text-xs text-[#9AA3BA]">Playback rate</dt>
+            <dd className="font-mono text-[#F5F7FF] mt-0.5">
               {audioDiag.currentPlaybackRate.toFixed(4)}×
             </dd>
           </div>
           <div>
-            <dt className="text-xs text-[#98A2B3]">Base / Output latency</dt>
-            <dd className="font-mono text-[#F1F3F5] mt-0.5">
+            <dt className="text-xs text-[#9AA3BA]">Base / Output latency</dt>
+            <dd className="font-mono text-[#F5F7FF] mt-0.5">
               {formatMs(audioDiag.baseLatencyMs, 1)} / {formatMs(audioDiag.outputLatencyMs, 1)}
             </dd>
           </div>
           <div>
-            <dt className="text-xs text-[#98A2B3]">Decoded RAM estimate</dt>
-            <dd className="font-mono text-[#F1F3F5] mt-0.5">
+            <dt className="text-xs text-[#9AA3BA]">Decoded RAM estimate</dt>
+            <dd className="font-mono text-[#F5F7FF] mt-0.5">
               {audioDiag.decodedApproxMemoryMb !== null
                 ? `${audioDiag.decodedApproxMemoryMb.toFixed(1)} MB`
                 : 'None loaded'}
             </dd>
           </div>
           <div>
-            <dt className="text-xs text-[#98A2B3]">Drift reschedules</dt>
-            <dd className="font-mono text-[#F1F3F5] mt-0.5">
+            <dt className="text-xs text-[#9AA3BA]">Drift reschedules</dt>
+            <dd className="font-mono text-[#F5F7FF] mt-0.5">
               {audioDiag.rescheduleCount} · {audioDiag.lastCorrectionMode}
             </dd>
           </div>
         </dl>
       </div>
 
-      {/* Honest technical limitations note */}
-      <div className="rounded-2xl bg-[#12151A] border border-[#232830] p-5 flex items-start gap-3">
-        <ShieldAlert className="w-5 h-5 text-[#F0B429] shrink-0 mt-0.5" />
-        <div className="text-xs text-[#98A2B3] leading-relaxed space-y-1.5">
-          <p className="text-[#F1F3F5] font-medium">Real-world sync accuracy & browser limits</p>
+      {/* Honest architectural status for Android system audio capture */}
+      <div className="glass-panel rounded-3xl p-5 sm:p-6 flex items-start gap-3.5">
+        <div className="w-10 h-10 rounded-2xl bg-[#8B5CF6]/15 border border-[#8B5CF6]/30 flex items-center justify-center text-[#C4B5FD] shrink-0 mt-0.5">
+          <Smartphone className="w-5 h-5" />
+        </div>
+        <div className="text-xs text-[#9AA3BA] leading-relaxed space-y-2 min-w-0">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-sm text-[#F5F7FF] font-semibold">
+              Android System Audio Capture (Future Native Phase)
+            </p>
+            <span className="font-mono text-[11px] text-[#C4B5FD]">
+              {captureCapability.supported ? 'Native adapter active' : 'Web sandbox: unavailable'}
+            </span>
+          </div>
+          <p>{captureCapability.reason}</p>
+          <p className="text-[#CBD5E1]">
+            For the future Android companion app, the bridge contract lives in{' '}
+            <code className="font-mono text-[#38BDF8]">shared/nativeAudioCaptureBridge.ts</code>{' '}
+            and expects Android 10+ <code className="font-mono text-[#F5F7FF]">AudioPlaybackCapture</code>{' '}
+            with explicit user <code className="font-mono text-[#F5F7FF]">MediaProjection</code> consent
+            and source-app DRM compliance. No simulated capture button is shown in the web player.
+          </p>
+        </div>
+      </div>
+
+      <div className="glass-panel-soft rounded-3xl p-5 flex items-start gap-3.5">
+        <ShieldAlert className="w-5 h-5 text-[#FBBF24] shrink-0 mt-0.5" />
+        <div className="text-xs text-[#9AA3BA] leading-relaxed space-y-1.5">
+          <p className="text-[#F5F7FF] font-semibold">Real-world sync accuracy & browser limits</p>
           <p>
-            Sub-50 ms alignment is a measured target on shared Wi-Fi with active screens and built-in
-            speakers — not a guarantee on every phone. Browser{' '}
-            <code className="font-mono text-[#F1F3F5]">outputLatency</code> is diagnostic only and
-            can be inaccurate on mobile DSPs or Bluetooth earbuds.
+            Tight alignment works best on shared Wi-Fi with screens awake and built-in phone speakers.
+            Mobile DSPs, battery savers, and Bluetooth earbuds add hardware latency that browsers cannot
+            always read from <code className="font-mono text-[#F5F7FF]">outputLatency</code>.
           </p>
           <p>
-            Place phones side by side, tap <strong className="text-[#F1F3F5]">Schedule sync beep</strong>,
-            record both beeps on a third device or audio editor, and dial in any constant hardware
-            offset using the device timing slider.
+            Place phones side by side, tap <strong className="text-[#F5F7FF]">Schedule sync beep</strong>,
+            and adjust each phone&apos;s <strong className="text-[#F5F7FF]">Device timing offset</strong>{' '}
+            slider to cancel out constant speaker lag.
           </p>
         </div>
       </div>

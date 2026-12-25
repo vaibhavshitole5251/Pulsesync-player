@@ -1,5 +1,5 @@
-import { useMemo } from 'react';
 import {
+  Disc3,
   Pause,
   Play,
   RotateCcw,
@@ -10,11 +10,17 @@ import {
   VolumeX,
 } from 'lucide-react';
 import type { PlaybackState, PlaybackStatus, TrackMeta } from '../../shared/protocol';
+import type { SyncAudioEngine } from '../lib/audioEngine';
 import { formatTimeSec } from '../lib/format';
+import { AudioVisualizer } from './AudioVisualizer';
+import defaultAlbumArt from '../assets/images/default_album_art_1798223209471.jpg';
 
 interface PlaybackControlsProps {
   isHost: boolean;
+  hostName?: string;
   track: TrackMeta | null;
+  artworkUrl: string | null;
+  engine: SyncAudioEngine | null;
   playback: PlaybackState;
   localStatus: PlaybackStatus;
   positionSec: number;
@@ -32,9 +38,14 @@ interface PlaybackControlsProps {
   trackCount: number;
 }
 
+const DEFAULT_ALBUM_ART = defaultAlbumArt;
+
 export function PlaybackControls({
   isHost,
+  hostName,
   track,
+  artworkUrl,
+  engine,
   playback,
   localStatus,
   positionSec,
@@ -51,233 +62,233 @@ export function PlaybackControls({
   canPlayLocal,
   trackCount,
 }: PlaybackControlsProps) {
-  const effectiveDuration = Math.max(durationSec, track?.durationSec ?? 0, 1);
-  const clampedPos = Math.min(effectiveDuration, Math.max(0, positionSec));
-  const progressPct = Math.min(100, Math.max(0, (clampedPos / effectiveDuration) * 100));
+  const isPlayingOrScheduled =
+    playback.status === 'playing' || playback.status === 'scheduled';
+  const isPaused = playback.status === 'paused';
+  const isYoutube = track?.format === 'youtube';
+  const displayPositionSec =
+    durationSec > 0 ? Math.min(durationSec, Math.max(0, positionSec)) : Math.max(0, positionSec);
+  const progressFraction = durationSec > 0 ? Math.min(1, displayPositionSec / durationSec) : 0;
 
-  const isPlayingOrScheduled = playback.status === 'playing' || playback.status === 'scheduled';
-
-  // Deterministic subtle waveform bar heights from track ID
-  const waveBars = useMemo(() => {
-    const seedStr = track?.id || 'pulsesync';
-    let seed = 0;
-    for (let i = 0; i < seedStr.length; i++) {
-      seed = (seed * 31 + seedStr.charCodeAt(i)) >>> 0;
-    }
-    return Array.from({ length: 42 }, (_, idx) => {
-      seed = (seed * 1664525 + 1013904223) >>> 0;
-      const base = 24 + (seed % 64);
-      const envelope = 0.72 + 0.28 * Math.sin((idx / 41) * Math.PI);
-      return Math.round(base * envelope);
-    });
-  }, [track?.id]);
-
-  const statusText =
-    countdownMs !== null && countdownMs > 30
+  const statusText = !track
+    ? 'Waiting for a track'
+    : countdownMs !== null && countdownMs > 60
       ? `Starting in ${(countdownMs / 1000).toFixed(1)}s`
-      : playback.status === 'playing'
-        ? localStatus === 'playing'
-          ? 'Playing in sync'
-          : 'Playing in room'
-        : playback.status === 'paused'
-          ? 'Paused'
-          : 'Stopped';
+      : localStatus === 'playing'
+        ? 'Playing in sync'
+        : isPlayingOrScheduled
+          ? canPlayLocal
+            ? 'Synced playback active'
+            : 'Buffering audio…'
+          : isPaused
+            ? 'Paused'
+            : 'Ready to play';
+
+  const handlePrimaryToggle = () => {
+    if (!isHost || !track) return;
+    if (isPlayingOrScheduled) {
+      onPause();
+    } else if (isPaused) {
+      onResume();
+    } else {
+      onPlay();
+    }
+  };
+
+  const displayArt = artworkUrl || DEFAULT_ALBUM_ART;
 
   return (
-    <div className="rounded-2xl bg-[#12151A] border border-[#232830] p-5 sm:p-6">
-      <div className="flex items-start justify-between gap-4">
-        <div className="min-w-0">
-          <p className="text-xs text-[#98A2B3]">
-            {track ? `${track.format.toUpperCase()} · ${statusText}` : 'No track selected'}
-          </p>
-          <h2 className="font-display text-2xl sm:text-3xl font-semibold text-[#F1F3F5] mt-1 truncate">
+    <div
+      className={`glass-panel rounded-3xl p-5 sm:p-6 space-y-5 transition-shadow duration-300 ${
+        isPlayingOrScheduled ? 'glow-ring-playing' : ''
+      }`}
+    >
+      {/* Album artwork + Track metadata (Apple Music spatial presentation) */}
+      <div className="flex flex-col sm:flex-row sm:items-center gap-5">
+        <div className="relative shrink-0 mx-auto sm:mx-0">
+          {isPlayingOrScheduled && (
+            <div
+              aria-hidden="true"
+              className="absolute -inset-2 rounded-3xl bg-gradient-to-tr from-[#8B5CF6]/45 via-transparent to-[#38BDF8]/40 blur-xl animate-art-glow"
+            />
+          )}
+          <div className="relative w-32 h-32 sm:w-28 sm:h-28 rounded-2xl overflow-hidden bg-[#0A0B12] border border-white/10 shadow-[0_14px_36px_-10px_rgba(0,0,0,0.8)]">
+            <img
+              src={displayArt}
+              alt={track ? `${track.title} album artwork` : 'PulseSync acoustic artwork'}
+              referrerPolicy="no-referrer"
+              className={`w-full h-full object-cover transition-transform duration-500 ${
+                isPlayingOrScheduled ? 'scale-[1.03]' : 'scale-100'
+              }`}
+            />
+          </div>
+        </div>
+
+        <div className="min-w-0 flex-1 text-center sm:text-left space-y-1.5">
+          <div className="flex flex-wrap items-center justify-center sm:justify-start gap-x-2 gap-y-0.5 text-xs text-[#9AA3BA]">
+            {track && (
+              <>
+                <span className="font-medium text-[#A78BFA] uppercase tracking-wider">
+                  {track.format}
+                </span>
+                <span aria-hidden="true">·</span>
+              </>
+            )}
+            <span className={isPlayingOrScheduled ? 'text-[#2DD4BF] font-medium' : ''}>
+              {statusText}
+            </span>
+          </div>
+
+          <h2 className="font-display text-2xl font-semibold tracking-tight text-[#F5F7FF] truncate">
             {track ? track.title : 'Ready for music'}
           </h2>
-          {track && (
-            <p className="text-xs text-[#98A2B3] mt-1 truncate">
-              {track.originalName}
-              {playback.commandSeq > 0 ? ` · Seq #${playback.commandSeq}` : ''}
-            </p>
-          )}
-        </div>
-      </div>
 
-      {/* Waveform progress display (interactive seek for Host) */}
-      <div className="mt-6">
-        <div
-          className="h-16 flex items-end gap-[3px] w-full overflow-hidden rounded-lg px-0.5"
-          aria-hidden="true"
-        >
-          {waveBars.map((height, idx) => {
-            const barPct = (idx / (waveBars.length - 1)) * 100;
-            const active = barPct <= progressPct;
-            return (
-              <div
-                key={idx}
-                className={`flex-1 rounded-sm transition-colors duration-150 ${
-                  active ? 'bg-[#FF6B35]' : 'bg-[#232830]'
-                }`}
-                style={{ height: `${height}%` }}
-              />
-            );
-          })}
-        </div>
-
-        <div className="mt-3">
-          {isHost && track ? (
-            <input
-              type="range"
-              aria-label="Seek track position"
-              min={0}
-              max={effectiveDuration}
-              step={0.1}
-              value={clampedPos}
-              onChange={(e) => onSeek(Number(e.target.value))}
-              className="studio-slider w-full"
-            />
-          ) : (
-            <div className="h-1.5 w-full rounded-full bg-[#232830] overflow-hidden">
-              <div
-                className="h-full bg-[#FF6B35] transition-all duration-200"
-                style={{ width: `${progressPct}%` }}
-              />
-            </div>
-          )}
-
-          <div className="flex items-center justify-between font-mono text-xs text-[#98A2B3] mt-2">
-            <span>{formatTimeSec(clampedPos)}</span>
-            <span>{formatTimeSec(track?.durationSec ?? durationSec)}</span>
-          </div>
-        </div>
-      </div>
-
-      {/* Transport controls for Host */}
-      {isHost ? (
-        <div className="mt-5 flex flex-col sm:flex-row items-center justify-between gap-4">
-          <div className="flex items-center justify-center gap-2 sm:gap-3">
-            <button
-              type="button"
-              onClick={onPrev}
-              disabled={trackCount < 2}
-              aria-label="Previous track"
-              className="min-h-[48px] min-w-[48px] inline-flex items-center justify-center rounded-xl bg-[#181C23] border border-[#232830] text-[#F1F3F5] hover:border-[#3A424F] disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-default"
-            >
-              <SkipBack className="w-5 h-5" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onSeek(Math.max(0, clampedPos - 10))}
-              disabled={!track}
-              aria-label="Seek backward 10 seconds"
-              className="min-h-[48px] min-w-[48px] inline-flex items-center justify-center rounded-xl bg-[#181C23] border border-[#232830] text-[#F1F3F5] hover:border-[#3A424F] disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-default"
-            >
-              <RotateCcw className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                if (!track) return;
-                if (isPlayingOrScheduled) {
-                  onPause();
-                } else if (playback.status === 'paused') {
-                  onResume();
-                } else {
-                  onPlay();
-                }
-              }}
-              disabled={!track || !canPlayLocal}
-              aria-label={
-                isPlayingOrScheduled
-                  ? 'Pause for everyone'
-                  : playback.status === 'paused'
-                    ? 'Resume for everyone'
-                    : 'Play for everyone'
-              }
-              className="min-h-[56px] px-7 inline-flex items-center justify-center gap-2.5 rounded-2xl bg-[#FF6B35] text-[#0B0D10] font-semibold text-base hover:bg-[#FF8052] active:scale-[0.98] disabled:opacity-40 transition-all cursor-pointer disabled:cursor-default whitespace-nowrap shrink-0"
-            >
-              {isPlayingOrScheduled ? (
-                <>
-                  <Pause className="w-5 h-5 fill-current" />
-                  <span>Pause</span>
-                </>
-              ) : (
-                <>
-                  <Play className="w-5 h-5 fill-current" />
-                  <span>{playback.status === 'paused' ? 'Resume' : 'Play'}</span>
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onSeek(Math.min(effectiveDuration, clampedPos + 10))}
-              disabled={!track}
-              aria-label="Seek forward 10 seconds"
-              className="min-h-[48px] min-w-[48px] inline-flex items-center justify-center rounded-xl bg-[#181C23] border border-[#232830] text-[#F1F3F5] hover:border-[#3A424F] disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-default"
-            >
-              <RotateCw className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={onNext}
-              disabled={trackCount < 2}
-              aria-label="Next track"
-              className="min-h-[48px] min-w-[48px] inline-flex items-center justify-center rounded-xl bg-[#181C23] border border-[#232830] text-[#F1F3F5] hover:border-[#3A424F] disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-default"
-            >
-              <SkipForward className="w-5 h-5" />
-            </button>
-          </div>
-
-          <div className="flex items-center gap-2 w-full sm:w-44 shrink-0">
-            <button
-              type="button"
-              onClick={() => onVolumeChange(volume > 0 ? 0 : 0.9)}
-              aria-label={volume > 0 ? 'Mute local volume' : 'Unmute local volume'}
-              className="min-h-[44px] min-w-[44px] shrink-0 inline-flex items-center justify-center rounded-xl text-[#98A2B3] hover:text-[#F1F3F5] cursor-pointer"
-            >
-              {volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-            </button>
-            <input
-              type="range"
-              aria-label="Local volume"
-              min={0}
-              max={1}
-              step={0.02}
-              value={volume}
-              onChange={(e) => onVolumeChange(Number(e.target.value))}
-              className="studio-slider flex-1 min-w-0"
-            />
-          </div>
-        </div>
-      ) : (
-        <div className="mt-5 flex items-center justify-between gap-4 pt-4 border-t border-[#232830]">
-          <p className="text-xs text-[#98A2B3]">
-            Host controls play, pause, seek, and track skips for the room.
+          <p className="text-xs text-[#9AA3BA] truncate">
+            {track ? (
+              <>
+                {track.artist ? `${track.artist} · ` : ''}
+                Hosted by {hostName || 'Host'} · Seq #{playback.commandSeq}
+              </>
+            ) : (
+              `Hosted by ${hostName || 'Host'} · Pick an MP3/WAV or paste a YouTube link above`
+            )}
           </p>
-          <div className="flex items-center gap-2 w-36 shrink-0">
-            <button
-              type="button"
-              onClick={() => onVolumeChange(volume > 0 ? 0 : 0.9)}
-              aria-label={volume > 0 ? 'Mute local volume' : 'Unmute local volume'}
-              className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl text-[#98A2B3] hover:text-[#F1F3F5] cursor-pointer"
-            >
-              {volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-            </button>
-            <input
-              type="range"
-              aria-label="Local volume"
-              min={0}
-              max={1}
-              step={0.02}
-              value={volume}
-              onChange={(e) => onVolumeChange(Number(e.target.value))}
-              className="studio-slider flex-1"
-            />
-          </div>
         </div>
+      </div>
+
+      {/* Live Web Audio AnalyserNode Visualizer */}
+      <div className="rounded-2xl bg-black/35 border border-white/[0.05] px-3 py-2">
+        {track ? (
+          <AudioVisualizer
+            engine={engine}
+            isPlaying={isPlayingOrScheduled && (isYoutube || localStatus === 'playing' || localStatus === 'scheduled')}
+            isYoutube={isYoutube}
+            progressFraction={progressFraction}
+          />
+        ) : (
+          <div className="h-14 flex items-center justify-center gap-2 text-xs text-[#64748B]">
+            <Disc3 className="w-4 h-4 text-[#8B5CF6]/70" />
+            <span>Live waveform reacts once music plays</span>
+          </div>
+        )}
+      </div>
+
+      {/* Seek / progress bar */}
+      <div className="space-y-2">
+        {track && isHost && durationSec > 0 && (
+          <input
+            type="range"
+            min={0}
+            max={Math.max(1, durationSec)}
+            step={0.1}
+            value={Math.min(durationSec, Math.max(0, positionSec))}
+            onChange={(e) => onSeek(Number(e.target.value))}
+            aria-label="Seek track position"
+            className="studio-slider w-full"
+          />
+        )}
+        <div className="flex items-center justify-between text-xs font-mono text-[#9AA3BA] tabular-nums">
+          <span>{formatTimeSec(displayPositionSec)}</span>
+          <span>{formatTimeSec(durationSec)}</span>
+        </div>
+      </div>
+
+      {/* Playback controls + Per-device volume */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-1">
+        <div className="flex items-center justify-center sm:justify-start gap-2">
+          <button
+            type="button"
+            disabled={!isHost || trackCount < 2}
+            onClick={onPrev}
+            aria-label="Previous track"
+            className="min-h-[44px] min-w-[44px] rounded-xl bg-white/[0.05] border border-white/[0.08] flex items-center justify-center text-[#E2E8F0] hover:bg-white/[0.1] disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-default"
+          >
+            <SkipBack className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            disabled={!isHost || !track}
+            onClick={() => onSeek(Math.max(0, positionSec - 10))}
+            aria-label="Seek backward 10 seconds"
+            className="min-h-[44px] min-w-[44px] rounded-xl bg-white/[0.05] border border-white/[0.08] flex items-center justify-center text-[#E2E8F0] hover:bg-white/[0.1] disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-default"
+          >
+            <RotateCcw className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            disabled={!isHost || !track}
+            onClick={handlePrimaryToggle}
+            aria-label={isPlayingOrScheduled ? 'Pause for everyone' : 'Play for everyone'}
+            className={`min-h-[52px] min-w-[116px] px-6 rounded-2xl text-sm font-semibold inline-flex items-center justify-center gap-2 transition-all active:scale-[0.96] disabled:opacity-40 cursor-pointer disabled:cursor-default ${
+              isPlayingOrScheduled
+                ? 'bg-gradient-to-r from-[#2DD4BF] to-[#38BDF8] text-[#050508] shadow-[0_8px_28px_-8px_rgba(45,212,191,0.55)]'
+                : 'btn-neon-primary'
+            }`}
+          >
+            {isPlayingOrScheduled ? (
+              <>
+                <Pause className="w-4 h-4 fill-current" />
+                <span>Pause</span>
+              </>
+            ) : (
+              <>
+                <Play className="w-4 h-4 fill-current" />
+                <span>Play</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            disabled={!isHost || !track}
+            onClick={() => onSeek(Math.min(durationSec || positionSec + 10, positionSec + 10))}
+            aria-label="Seek forward 10 seconds"
+            className="min-h-[44px] min-w-[44px] rounded-xl bg-white/[0.05] border border-white/[0.08] flex items-center justify-center text-[#E2E8F0] hover:bg-white/[0.1] disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-default"
+          >
+            <RotateCw className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            disabled={!isHost || trackCount < 2}
+            onClick={onNext}
+            aria-label="Next track"
+            className="min-h-[44px] min-w-[44px] rounded-xl bg-white/[0.05] border border-white/[0.08] flex items-center justify-center text-[#E2E8F0] hover:bg-white/[0.1] disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-default"
+          >
+            <SkipForward className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Per-device volume control */}
+        <div className="flex items-center gap-2.5 w-full sm:w-44 shrink-0 min-w-0">
+          <button
+            type="button"
+            onClick={() => onVolumeChange(volume > 0 ? 0 : 0.9)}
+            aria-label={volume === 0 ? 'Unmute local volume' : 'Mute local volume'}
+            className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-[#9AA3BA] hover:text-[#F5F7FF] transition-colors shrink-0 cursor-pointer"
+          >
+            {volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+          </button>
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.02}
+            value={volume}
+            onChange={(e) => onVolumeChange(Number(e.target.value))}
+            aria-label="Local volume"
+            className="studio-slider flex-1 min-w-0"
+          />
+        </div>
+      </div>
+
+      {!isHost && (
+        <p className="text-xs text-[#9AA3BA] text-center sm:text-left">
+          {hostName || 'The host'} controls play, pause, and seek for all connected phones. Adjust
+          volume independently on your device.
+        </p>
       )}
     </div>
   );

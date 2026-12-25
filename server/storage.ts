@@ -98,6 +98,23 @@ export class TempAudioStorage {
     return dest;
   }
 
+  getTrackArtworkPath(roomCode: string, trackId: string): string {
+    assertSafeSegment(trackId);
+    const roomDir = this.getRoomDir(roomCode);
+    const filePath = path.resolve(roomDir, `${trackId}.art`);
+    if (!filePath.startsWith(roomDir + path.sep)) {
+      throw new Error('Artwork storage path escaped room directory');
+    }
+    return filePath;
+  }
+
+  async writeTrackArtwork(roomCode: string, trackId: string, buffer: Buffer): Promise<string> {
+    this.ensureRoomDir(roomCode);
+    const filePath = this.getTrackArtworkPath(roomCode, trackId);
+    await fs.promises.writeFile(filePath, buffer);
+    return filePath;
+  }
+
   async deleteFile(filePath: string): Promise<void> {
     try {
       await fs.promises.unlink(filePath);
@@ -108,7 +125,8 @@ export class TempAudioStorage {
 
   async deleteTrack(roomCode: string, trackId: string, format: 'mp3' | 'wav'): Promise<void> {
     const filePath = this.getTrackFilePath(roomCode, trackId, format);
-    await this.deleteFile(filePath);
+    const artPath = this.getTrackArtworkPath(roomCode, trackId);
+    await Promise.all([this.deleteFile(filePath), this.deleteFile(artPath)]);
   }
 
   async deleteRoom(roomCode: string): Promise<void> {

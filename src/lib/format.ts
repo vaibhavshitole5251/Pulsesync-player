@@ -50,12 +50,12 @@ export function syncQualityTextClass(quality: SyncQuality): string {
   switch (quality) {
     case 'excellent':
     case 'good':
-      return 'text-[#2EC4A0]';
+      return 'text-[#2DD4BF]';
     case 'fair':
-      return 'text-[#F0B429]';
+      return 'text-[#FBBF24]';
     case 'poor':
-      return 'text-[#F05A5A]';
+      return 'text-[#FB7185]';
     default:
-      return 'text-[#98A2B3]';
+      return 'text-[#9AA3BA]';
   }
 }

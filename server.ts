@@ -19,6 +19,7 @@ import {
 } from './shared/protocol';
 import { buildYoutubeWatchUrl, extractYoutubeVideoId } from './shared/youtube';
 import { RoomManager, serverNowMs } from './server/roomManager';
+import { parseMp3FileMetadata } from './server/metadata';
 import { TempAudioStorage } from './server/storage';
 import {
   SlidingWindowRateLimiter,
@@ -230,12 +231,32 @@ app.post(
       }
 
       const trackId = `trk_${crypto.randomBytes(6).toString('hex')}`;
-      const { safeName, title } = sanitizeOriginalFilename(file.originalname);
+      const { safeName, title: fallbackTitle } = sanitizeOriginalFilename(file.originalname);
       await storage.moveIntoRoom(file.path, roomCode, trackId, validation.format);
+
+      let displayTitle = fallbackTitle;
+      let artist: string | null = null;
+      let hasArtwork = false;
+      let artworkMimeType: string | null = null;
+
+      if (validation.format === 'mp3') {
+        const storedPath = storage.getTrackFilePath(roomCode, trackId, 'mp3');
+        const id3 = await parseMp3FileMetadata(storedPath);
+        if (id3.title) displayTitle = id3.title;
+        if (id3.artist) artist = id3.artist;
+        if (id3.artwork) {
+          await storage.writeTrackArtwork(roomCode, trackId, id3.artwork.data);
+          hasArtwork = true;
+          artworkMimeType = id3.artwork.mimeType;
+        }
+      }
 
       const meta: TrackMeta = {
         id: trackId,
-        title,
+        title: displayTitle,
+        artist,
+        hasArtwork,
+        artworkMimeType,
         originalName: safeName,
         mimeType: validation.mimeType,
         format: validation.format,
@@ -403,13 +424,71 @@ app.get('/api/rooms/:code/tracks/:trackId/audio', async (req, res) => {
   }
 
   const stat = await fs.promises.stat(filePath);
+  const totalSize = stat.size;
   res.setHeader('Content-Type', track.mimeType);
-  res.setHeader('Content-Length', String(stat.size));
   res.setHeader('Cache-Control', 'private, max-age=3600');
   res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Content-Disposition', `inline; filename="${track.id}.${track.format}"`);
 
+  const rangeHeader = req.headers.range;
+  if (rangeHeader) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+    if (match) {
+      const start = match[1] ? Number(match[1]) : 0;
+      const end = match[2] ? Math.min(totalSize - 1, Number(match[2])) : totalSize - 1;
+      if (Number.isInteger(start) && Number.isInteger(end) && start >= 0 && start <= end && start < totalSize) {
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+        res.setHeader('Content-Length', String(end - start + 1));
+        const partial = fs.createReadStream(filePath, { start, end });
+        partial.on('error', () => {
+          if (!res.headersSent) res.status(500).end();
+        });
+        partial.pipe(res);
+        return;
+      }
+      res.status(416);
+      res.setHeader('Content-Range', `bytes */${totalSize}`);
+      res.end();
+      return;
+    }
+  }
+
+  res.setHeader('Content-Length', String(totalSize));
   const stream = fs.createReadStream(filePath);
+  stream.on('error', () => {
+    if (!res.headersSent) res.status(500).end();
+  });
+  stream.pipe(res);
+});
+
+/** Serve embedded album artwork extracted from uploaded MP3 (authenticated participant access). */
+app.get('/api/rooms/:code/tracks/:trackId/artwork', async (req, res) => {
+  const codeResult = roomCodeSchema.safeParse(req.params.code);
+  if (!codeResult.success) {
+    res.status(400).json({ error: 'Invalid room code.' });
+    return;
+  }
+  const auth = roomManager.authenticateHttpToken(codeResult.data, getBearerToken(req), false);
+  if (!auth) {
+    res.status(403).json({ error: 'Authorized room session required.' });
+    return;
+  }
+  const track = auth.room.playlist.find((t) => t.id === req.params.trackId);
+  if (!track || !track.hasArtwork || !track.artworkMimeType) {
+    res.status(404).json({ error: 'Artwork not available.' });
+    return;
+  }
+  const artPath = storage.getTrackArtworkPath(codeResult.data, track.id);
+  if (!fs.existsSync(artPath)) {
+    res.status(404).json({ error: 'Artwork file not found.' });
+    return;
+  }
+  const stat = await fs.promises.stat(artPath);
+  res.setHeader('Content-Type', track.artworkMimeType);
+  res.setHeader('Content-Length', String(stat.size));
+  res.setHeader('Cache-Control', 'private, max-age=3600');
+  const stream = fs.createReadStream(artPath);
   stream.on('error', () => {
     if (!res.headersSent) res.status(500).end();
   });

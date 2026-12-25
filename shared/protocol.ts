@@ -25,6 +25,9 @@ export type SyncQuality = 'excellent' | 'good' | 'fair' | 'poor' | 'unsynced';
 export interface TrackMeta {
   id: string;
   title: string;
+  artist?: string | null;
+  hasArtwork?: boolean;
+  artworkMimeType?: string | null;
   originalName: string;
   mimeType: string;
   format: 'mp3' | 'wav' | 'youtube';

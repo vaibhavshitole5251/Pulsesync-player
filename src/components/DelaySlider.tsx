@@ -9,17 +9,17 @@ interface DelaySliderProps {
 
 export function DelaySlider({ delayMs, onChange }: DelaySliderProps) {
   return (
-    <div className="rounded-2xl bg-[#12151A] border border-[#232830] p-5">
+    <div className="glass-panel rounded-3xl p-5">
       <div className="flex items-start justify-between gap-4">
         <div>
-          <h3 className="text-base font-semibold text-[#F1F3F5]">Device timing offset</h3>
-          <p className="text-xs text-[#98A2B3] mt-1">
-            Positive delay makes this phone play later. Saved for this browser.
+          <h3 className="text-base font-semibold text-[#F5F7FF]">Device timing offset</h3>
+          <p className="text-xs text-[#9AA3BA] mt-1">
+            Positive delay makes this phone play later. Saved locally on this browser.
           </p>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          <span className="font-mono text-lg font-semibold text-[#FF6B35]">
+          <span className="font-mono text-lg font-semibold bg-gradient-to-r from-[#C4B5FD] to-[#38BDF8] bg-clip-text text-transparent">
             {formatSignedMs(delayMs)}
           </span>
           <button
@@ -27,7 +27,7 @@ export function DelaySlider({ delayMs, onChange }: DelaySliderProps) {
             onClick={() => onChange(0)}
             disabled={delayMs === 0}
             aria-label="Reset device delay to 0 ms"
-            className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl bg-[#181C23] border border-[#232830] text-[#98A2B3] hover:text-[#F1F3F5] disabled:opacity-40 transition-colors cursor-pointer disabled:cursor-default"
+            className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl bg-white/[0.04] border border-white/[0.09] text-[#9AA3BA] hover:text-[#F5F7FF] hover:border-white/[0.18] disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-default"
           >
             <RotateCcw className="w-4 h-4" />
           </button>
@@ -48,42 +48,31 @@ export function DelaySlider({ delayMs, onChange }: DelaySliderProps) {
           onChange={(e) => onChange(Number(e.target.value))}
           className="studio-slider w-full"
         />
-        <div className="flex items-center justify-between text-xs font-mono text-[#98A2B3] mt-2">
+        <div className="flex items-center justify-between text-[11px] font-mono text-[#9AA3BA] mt-2">
           <span>{DEVICE_DELAY_MIN_MS} ms (earlier)</span>
           <span>0 ms</span>
           <span>+{DEVICE_DELAY_MAX_MS} ms (later)</span>
         </div>
       </div>
 
-      <div className="flex items-center justify-between gap-2 mt-4">
-        <button
-          type="button"
-          onClick={() => onChange(Math.max(DEVICE_DELAY_MIN_MS, delayMs - 10))}
-          className="flex-1 min-h-[44px] rounded-xl bg-[#181C23] border border-[#232830] text-sm font-mono text-[#F1F3F5] hover:border-[#3A424F] transition-colors cursor-pointer"
-        >
-          -10 ms
-        </button>
-        <button
-          type="button"
-          onClick={() => onChange(Math.max(DEVICE_DELAY_MIN_MS, delayMs - 5))}
-          className="flex-1 min-h-[44px] rounded-xl bg-[#181C23] border border-[#232830] text-sm font-mono text-[#F1F3F5] hover:border-[#3A424F] transition-colors cursor-pointer"
-        >
-          -5 ms
-        </button>
-        <button
-          type="button"
-          onClick={() => onChange(Math.min(DEVICE_DELAY_MAX_MS, delayMs + 5))}
-          className="flex-1 min-h-[44px] rounded-xl bg-[#181C23] border border-[#232830] text-sm font-mono text-[#F1F3F5] hover:border-[#3A424F] transition-colors cursor-pointer"
-        >
-          +5 ms
-        </button>
-        <button
-          type="button"
-          onClick={() => onChange(Math.min(DEVICE_DELAY_MAX_MS, delayMs + 10))}
-          className="flex-1 min-h-[44px] rounded-xl bg-[#181C23] border border-[#232830] text-sm font-mono text-[#F1F3F5] hover:border-[#3A424F] transition-colors cursor-pointer"
-        >
-          +10 ms
-        </button>
+      <div className="grid grid-cols-4 gap-2 mt-4">
+        {([
+          [-10, '-10 ms'],
+          [-5, '-5 ms'],
+          [5, '+5 ms'],
+          [10, '+10 ms'],
+        ] as const).map(([delta, label]) => (
+          <button
+            key={delta}
+            type="button"
+            onClick={() =>
+              onChange(Math.max(DEVICE_DELAY_MIN_MS, Math.min(DEVICE_DELAY_MAX_MS, delayMs + delta)))
+            }
+            className="min-h-[44px] rounded-xl bg-white/[0.04] border border-white/[0.08] text-xs sm:text-sm font-mono text-[#F5F7FF] hover:border-[#8B5CF6]/55 hover:bg-[#8B5CF6]/10 transition-colors cursor-pointer"
+          >
+            {label}
+          </button>
+        ))}
       </div>
     </div>
   );
