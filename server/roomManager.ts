@@ -395,7 +395,13 @@ export class RoomManager {
       this.broadcastPlaylist(room);
       this.broadcastParticipants(room);
       // Extra head start so connected phones can download & decode before the beat starts
-      this.schedulePlay(room, track.id, 0, 2200);
+      const hasPendingParticipants = [...room.participants.values()].some(
+        (p) =>
+          p.connectionState === 'connected' &&
+          !p.isHost &&
+          p.downloadTrackId !== track.id
+      );
+      this.schedulePlay(room, track.id, 0, hasPendingParticipants ? 3200 : 2600);
       return { ok: true, autoPlayed: true };
     }
 

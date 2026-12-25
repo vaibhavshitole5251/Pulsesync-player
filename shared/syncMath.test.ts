@@ -5,10 +5,12 @@ import {
   clientTimeToServerTime,
   computeDriftCorrection,
   computeNtpSample,
+  computePlaybackStartPlan,
   computeScheduleLeadMs,
   estimateClockFromSamples,
   getExpectedPlaybackOffsetSec,
   serverTimeToClientTime,
+  shouldRescheduleOnClockOffset,
 } from './syncMath';
 
 test('computeNtpSample calculates symmetric RTT and offset accurately', () => {
@@ -97,3 +99,143 @@ test('computeDriftCorrection distinguishes deadband, nudge, and hard reschedule'
   const far = computeDriftCorrection(10.25, 10.0);
   assert.equal(far.mode, 'reschedule');
 });
+
+test('computePlaybackStartPlan defers when clock is unsynced instead of using wrong epoch', () => {
+  const playback = {
+    status: 'playing' as const,
+    trackId: 't1',
+    anchorServerMs: 50000, // server epoch far ahead of client epoch
+    anchorOffsetSec: 0,
+    commandSeq: 2,
+    scheduledLeadMs: 2600,
+  };
+  const plan = computePlaybackStartPlan({
+    playback,
+    hasClockSync: false,
+    clockOffsetMs: 0,
+    contextState: 'running',
+    nowClientMs: 1200,
+    nowAudioSec: 1.0,
+    deviceDelayMs: 0,
+    durationSec: 180,
+  });
+  assert.equal(plan.action, 'wait_for_clock');
+});
+
+test('computePlaybackStartPlan flags blocked_autoplay when AudioContext is suspended', () => {
+  const playback = {
+    status: 'playing' as const,
+    trackId: 't1',
+    anchorServerMs: 18000,
+    anchorOffsetSec: 0,
+    commandSeq: 3,
+    scheduledLeadMs: 2600,
+  };
+  const plan = computePlaybackStartPlan({
+    playback,
+    hasClockSync: true,
+    clockOffsetMs: 15000,
+    contextState: 'suspended',
+    nowClientMs: 1000,
+    nowAudioSec: 0.5,
+    deviceDelayMs: 0,
+    durationSec: 180,
+  });
+  assert.equal(plan.action, 'blocked_autoplay');
+});
+
+test('computePlaybackStartPlan schedules future start and catches up late joiners accurately', () => {
+  const playback = {
+    status: 'playing' as const,
+    trackId: 't1',
+    anchorServerMs: 18000, // server epoch = client + 15000 => client target 3000ms
+    anchorOffsetSec: 2,
+    commandSeq: 4,
+    scheduledLeadMs: 2600,
+  };
+
+  // Arrived on time at client 1000ms -> schedules 2.0s in the future
+  const onTime = computePlaybackStartPlan({
+    playback,
+    hasClockSync: true,
+    clockOffsetMs: 15000,
+    contextState: 'running',
+    nowClientMs: 1000,
+    nowAudioSec: 5.0,
+    deviceDelayMs: 0,
+    durationSec: 180,
+  });
+  assert.equal(onTime.action, 'schedule');
+  assert.equal(onTime.caughtUp, false);
+  assert.equal(onTime.targetAudioSec, 7.0);
+  assert.equal(onTime.startOffsetSec, 2);
+
+  // Late joiner at client 10000ms (server 25000ms, 7s past anchor) -> catches up with 0.12s lead
+  const late = computePlaybackStartPlan({
+    playback,
+    hasClockSync: true,
+    clockOffsetMs: 15000,
+    contextState: 'running',
+    nowClientMs: 10000,
+    nowAudioSec: 14.0,
+    deviceDelayMs: 0,
+    durationSec: 180,
+  });
+  assert.equal(late.action, 'schedule');
+  assert.equal(late.caughtUp, true);
+  assert.ok(Math.abs(late.targetAudioSec - 14.12) < 0.001);
+  assert.ok(Math.abs(late.startOffsetSec - 9.12) < 0.001);
+
+  // Past end of track -> stop cleanly
+  const pastEnd = computePlaybackStartPlan({
+    playback,
+    hasClockSync: true,
+    clockOffsetMs: 15000,
+    contextState: 'running',
+    nowClientMs: 250000,
+    nowAudioSec: 20.0,
+    deviceDelayMs: 0,
+    durationSec: 180,
+  });
+  assert.equal(pastEnd.action, 'past_end');
+});
+
+test('shouldRescheduleOnClockOffset reschedules on initial sync, stopped state, or >35ms jump', () => {
+  assert.equal(
+    shouldRescheduleOnClockOffset({
+      wasUnsynced: true,
+      prevOffsetMs: 0,
+      nextOffsetMs: 15200,
+      localPlaybackStatus: 'stopped',
+    }),
+    true
+  );
+  assert.equal(
+    shouldRescheduleOnClockOffset({
+      wasUnsynced: false,
+      prevOffsetMs: 15200,
+      nextOffsetMs: 15210, // small 10ms jitter -> let drift loop smooth it
+      localPlaybackStatus: 'playing',
+    }),
+    false
+  );
+  assert.equal(
+    shouldRescheduleOnClockOffset({
+      wasUnsynced: false,
+      prevOffsetMs: 15200,
+      nextOffsetMs: 15260, // 60ms jump -> hard reschedule
+      localPlaybackStatus: 'playing',
+    }),
+    true
+  );
+  assert.equal(
+    shouldRescheduleOnClockOffset({
+      wasUnsynced: false,
+      prevOffsetMs: 15200,
+      nextOffsetMs: 15202,
+      localPlaybackStatus: 'stopped',
+    }),
+    true
+  );
+});
+

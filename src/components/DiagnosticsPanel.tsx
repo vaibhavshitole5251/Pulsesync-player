@@ -170,6 +170,8 @@ export function DiagnosticsPanel({
             <dt className="text-xs text-[#9AA3BA]">AudioContext</dt>
             <dd className="font-mono text-[#F5F7FF] mt-0.5 capitalize">
               {audioDiag.contextState}
+              {audioDiag.blockedByAutoplay ? ' · needs tap' : ''}
+              {audioDiag.waitingForClockSync ? ' · syncing clock' : ''}
             </dd>
           </div>
           <div>

@@ -3,9 +3,13 @@ import {
   clientTimeToAudioTime,
   clientTimeToServerTime,
   computeDriftCorrection,
+  computePlaybackStartPlan,
   getExpectedPlaybackOffsetSec,
   serverTimeToClientTime,
+  shouldRescheduleOnClockOffset,
 } from '../../shared/syncMath';
+
+export type DownloadPhase = 'idle' | 'downloading' | 'decoding' | 'ready' | 'error';
 
 export interface AudioDiagnostics {
   contextState: AudioContextState | 'uninitialized';
@@ -21,6 +25,9 @@ export interface AudioDiagnostics {
   rescheduleCount: number;
   wakeLockActive: boolean;
   wakeLockSupported: boolean;
+  blockedByAutoplay: boolean;
+  waitingForClockSync: boolean;
+  downloadPhase: DownloadPhase;
 }
 
 type AudioStateListener = (diag: AudioDiagnostics) => void;
@@ -55,11 +62,17 @@ export class SyncAudioEngine {
   private lastKnownPositionSec = 0;
 
   private scheduledStartTimer: number | null = null;
+  private verifyPlayRetryTimer: number | null = null;
   private driftTimer: number | null = null;
   private lastDriftMs: number | null = null;
   private lastCorrectionMode: 'none' | 'nudge' | 'reschedule' = 'none';
   private rescheduleCount = 0;
+  private consecutiveRescheduleHits = 0;
+  private lastRescheduleAtMs = 0;
   private localPlaybackStatus: PlaybackStatus = 'stopped';
+  private blockedByAutoplay = false;
+  private waitingForClockSync = false;
+  private downloadPhase: DownloadPhase = 'idle';
 
   private wakeLockSentinel: WakeLockSentinel | null = null;
   private stateListeners = new Set<AudioStateListener>();
@@ -145,45 +158,98 @@ export class SyncAudioEngine {
       rescheduleCount: this.rescheduleCount,
       wakeLockActive: this.wakeLockSentinel !== null && !this.wakeLockSentinel.released,
       wakeLockSupported: typeof navigator !== 'undefined' && 'wakeLock' in navigator,
+      blockedByAutoplay: this.blockedByAutoplay,
+      waitingForClockSync: this.waitingForClockSync,
+      downloadPhase: this.downloadPhase,
     };
   }
 
-  /** Must be called from a direct user tap/click on mobile Safari & Android Chrome. */
-  async unlockContext(): Promise<AudioContextState> {
+  private ensureContext(): AudioContext {
     if (!this.ctx) {
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx({ latencyHint: 'interactive' });
-      this.gainNode = this.ctx.createGain();
+      const ctx = new AudioCtx({ latencyHint: 'interactive' });
+      this.ctx = ctx;
+      this.gainNode = ctx.createGain();
       this.gainNode.gain.value = this.volume;
-      this.analyserNode = this.ctx.createAnalyser();
+      this.analyserNode = ctx.createAnalyser();
       this.analyserNode.fftSize = 64;
       this.analyserNode.smoothingTimeConstant = 0.78;
       this.gainNode.connect(this.analyserNode);
-      this.analyserNode.connect(this.ctx.destination);
-      this.ctx.addEventListener('statechange', () => {
+      this.analyserNode.connect(ctx.destination);
+      ctx.addEventListener('statechange', () => {
+        if (ctx !== this.ctx) return;
+        const state = ctx.state;
+        if (state === 'running') {
+          this.blockedByAutoplay = false;
+          // Auto-resume active playback if buffer is already decoded and clock is synced
+          if (
+            this.activePlayback &&
+            (this.activePlayback.status === 'playing' ||
+              this.activePlayback.status === 'scheduled') &&
+            this.decodedTrackId === this.activePlayback.trackId &&
+            this.decodedBuffer &&
+            this.localPlaybackStatus === 'stopped'
+          ) {
+            this.schedulePlayback(this.activePlayback, false);
+            return;
+          }
+        } else if (state === 'suspended' || (state as string) === 'interrupted') {
+          if (
+            this.activePlayback &&
+            (this.activePlayback.status === 'playing' ||
+              this.activePlayback.status === 'scheduled')
+          ) {
+            this.stopSource();
+            this.blockedByAutoplay = true;
+            this.setLocalStatus('stopped');
+          }
+        }
         this.emitDiagnostics();
       });
     }
+    return this.ctx;
+  }
 
-    if (this.ctx.state === 'suspended' || (this.ctx.state as string) === 'interrupted') {
-      await this.ctx.resume();
+  /** Must be called from a direct user tap/click on mobile Safari & Android Chrome. */
+  async unlockContext(): Promise<AudioContextState> {
+    const ctx = this.ensureContext();
+
+    if (ctx.state === 'suspended' || (ctx.state as string) === 'interrupted') {
+      await ctx.resume();
     }
 
     // Play a 1-sample silent buffer to firmly wake iOS Web Audio output pipeline
     try {
-      const silent = this.ctx.createBuffer(1, 1, this.ctx.sampleRate);
-      const src = this.ctx.createBufferSource();
+      const silent = ctx.createBuffer(1, 1, ctx.sampleRate);
+      const src = ctx.createBufferSource();
       src.buffer = silent;
-      src.connect(this.ctx.destination);
+      src.connect(ctx.destination);
       src.start(0);
     } catch {
       // Non-fatal
     }
 
+    if (ctx.state === 'running') {
+      this.blockedByAutoplay = false;
+      // Immediately reschedule pending/active playback internally — avoids stale React closures
+      if (
+        this.activePlayback &&
+        (this.activePlayback.status === 'playing' ||
+          this.activePlayback.status === 'scheduled') &&
+        this.decodedTrackId === this.activePlayback.trackId &&
+        this.decodedBuffer &&
+        !this.activeSource
+      ) {
+        this.schedulePlayback(this.activePlayback, false);
+      }
+    } else {
+      this.blockedByAutoplay = true;
+    }
+
     this.emitDiagnostics();
-    return this.ctx.state;
+    return ctx.state;
   }
 
   setVolume(vol: number): void {
@@ -194,8 +260,29 @@ export class SyncAudioEngine {
   }
 
   setClockOffset(offsetMs: number): void {
+    const wasUnsynced = !this.hasClockSync;
+    const prevOffsetMs = this.clockOffsetMs;
     this.clockOffsetMs = offsetMs;
     this.hasClockSync = true;
+    this.waitingForClockSync = false;
+
+    const active = this.activePlayback;
+    if (
+      active &&
+      (active.status === 'playing' || active.status === 'scheduled') &&
+      this.decodedTrackId === active.trackId &&
+      this.decodedBuffer &&
+      shouldRescheduleOnClockOffset({
+        wasUnsynced,
+        prevOffsetMs,
+        nextOffsetMs: offsetMs,
+        localPlaybackStatus: this.localPlaybackStatus,
+      })
+    ) {
+      this.schedulePlayback(active, !wasUnsynced);
+    } else {
+      this.emitDiagnostics();
+    }
   }
 
   setDeviceDelayMs(delayMs: number): void {
@@ -231,7 +318,9 @@ export class SyncAudioEngine {
     onProgress: (percent: number) => void
   ): Promise<{ durationSec: number }> {
     if (this.decodedTrackId === trackId && this.decodedBuffer) {
+      this.downloadPhase = 'ready';
       onProgress(100);
+      this.emitDiagnostics();
       return { durationSec: this.decodedBuffer.duration };
     }
 
@@ -242,40 +331,58 @@ export class SyncAudioEngine {
     const signal = this.abortController.signal;
 
     // Ensure AudioContext exists for decoding (doesn't require unlock yet in most browsers)
-    if (!this.ctx) {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx({ latencyHint: 'interactive' });
-      this.gainNode = this.ctx.createGain();
-      this.gainNode.gain.value = this.volume;
-      this.analyserNode = this.ctx.createAnalyser();
-      this.analyserNode.fftSize = 64;
-      this.analyserNode.smoothingTimeConstant = 0.78;
-      this.gainNode.connect(this.analyserNode);
-      this.analyserNode.connect(this.ctx.destination);
-      this.ctx.addEventListener('statechange', () => this.emitDiagnostics());
+    const ctx = this.ensureContext();
+
+    this.downloadPhase = 'downloading';
+    onProgress(2);
+    this.emitDiagnostics();
+
+    let response: Response | null = null;
+    let lastFetchErr: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetch(url, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${authToken}`,
+          },
+          signal,
+        });
+        if (!res.ok) {
+          let msg = `Download failed (${res.status})`;
+          try {
+            const body = await res.json();
+            if (body?.error) msg = body.error;
+          } catch {
+            // Ignore non-JSON error
+          }
+          // Retry once on transient 5xx responses only
+          if (res.status >= 500 && attempt === 0 && !signal.aborted) {
+            await new Promise((r) => window.setTimeout(r, 500));
+            continue;
+          }
+          throw new Error(msg);
+        }
+        response = res;
+        break;
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') throw err;
+        lastFetchErr = err;
+        const isTransient = err instanceof TypeError;
+        if (isTransient && attempt === 0 && !signal.aborted) {
+          await new Promise((r) => window.setTimeout(r, 500));
+          continue;
+        }
+        this.downloadPhase = 'error';
+        this.emitDiagnostics();
+        throw err;
+      }
     }
 
-    onProgress(2);
-
-    const response = await fetch(url, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${authToken}`,
-      },
-      signal,
-    });
-
-    if (!response.ok) {
-      let msg = `Download failed (${response.status})`;
-      try {
-        const body = await response.json();
-        if (body?.error) msg = body.error;
-      } catch {
-        // Ignore non-JSON error
-      }
-      throw new Error(msg);
+    if (!response) {
+      this.downloadPhase = 'error';
+      this.emitDiagnostics();
+      throw lastFetchErr instanceof Error ? lastFetchErr : new Error('Failed to fetch audio track.');
     }
 
     const contentLengthHeader = response.headers.get('content-length');
@@ -309,18 +416,36 @@ export class SyncAudioEngine {
       onProgress(92);
     }
 
+    if (arrayBuffer.byteLength === 0) {
+      this.downloadPhase = 'error';
+      this.emitDiagnostics();
+      throw new Error('Downloaded audio file was empty.');
+    }
+
     // Release previous decoded buffer before storing the new one (RAM discipline)
     this.stopSource();
     this.decodedBuffer = null;
     this.decodedTrackId = null;
+    this.downloadPhase = 'decoding';
+    onProgress(95);
+    this.emitDiagnostics();
 
-    const decoded = await this.ctx.decodeAudioData(arrayBuffer);
+    let decoded: AudioBuffer;
+    try {
+      decoded = await ctx.decodeAudioData(arrayBuffer);
+    } catch {
+      this.downloadPhase = 'error';
+      this.emitDiagnostics();
+      throw new Error('Browser could not decode this audio file. Try standard MP3 or WAV.');
+    }
+
     this.decodedBuffer = decoded;
     this.decodedTrackId = trackId;
+    this.downloadPhase = 'ready';
     onProgress(100);
     this.emitDiagnostics();
 
-    // If room is already playing/scheduled for this track (late joiner!), catch up right away
+    // If room is already playing/scheduled for this track (late joiner or track change!), catch up right away
     if (
       this.activePlayback &&
       this.activePlayback.trackId === trackId &&
@@ -343,6 +468,9 @@ export class SyncAudioEngine {
     this.decodedTrackId = null;
     this.activePlayback = null;
     this.lastDriftMs = null;
+    this.blockedByAutoplay = false;
+    this.waitingForClockSync = false;
+    this.downloadPhase = 'idle';
     this.setLocalStatus('stopped');
     this.emitDiagnostics();
   }
@@ -380,41 +508,48 @@ export class SyncAudioEngine {
 
   private schedulePlayback(playback: PlaybackState, isReschedule: boolean): void {
     if (!this.ctx || !this.gainNode || !this.decodedBuffer) return;
-    if (this.ctx.state !== 'running') {
+
+    const nowClientMs = performance.now();
+    const nowAudioSec = this.ctx.currentTime;
+    const plan = computePlaybackStartPlan({
+      playback,
+      hasClockSync: this.hasClockSync,
+      clockOffsetMs: this.clockOffsetMs,
+      contextState: this.ctx.state,
+      nowClientMs,
+      nowAudioSec,
+      deviceDelayMs: this.deviceDelayMs,
+      durationSec: this.decodedBuffer.duration,
+    });
+
+    if (plan.action === 'wait_for_clock') {
+      this.stopSource();
+      this.waitingForClockSync = true;
+      this.setLocalStatus('stopped');
+      this.emitDiagnostics();
+      return;
+    }
+
+    this.waitingForClockSync = false;
+
+    if (plan.action === 'blocked_autoplay') {
+      this.stopSource();
+      this.blockedByAutoplay = true;
+      this.setLocalStatus('stopped');
+      this.emitDiagnostics();
+      return;
+    }
+
+    this.blockedByAutoplay = false;
+
+    if (plan.action === 'past_end') {
+      this.stopSource();
+      this.setLocalStatus('stopped');
       this.emitDiagnostics();
       return;
     }
 
     this.stopSource();
-
-    const nowClientMs = performance.now();
-    const nowAudioSec = this.ctx.currentTime;
-    const offsetMs = this.hasClockSync ? this.clockOffsetMs : 0;
-
-    // Convert server anchor timestamp -> local monotonic -> AudioContext timeline
-    const targetClientMs = serverTimeToClientTime(playback.anchorServerMs, offsetMs);
-    let targetAudioSec = clientTimeToAudioTime(
-      targetClientMs,
-      nowClientMs,
-      nowAudioSec,
-      this.deviceDelayMs
-    );
-    let startOffsetSec = playback.anchorOffsetSec;
-
-    // Late joiner or past-due anchor: jump forward to the live server offset with a tiny lead
-    if (targetAudioSec < nowAudioSec + 0.04) {
-      const catchupLeadSec = 0.08;
-      const targetAtFutureAudio = nowAudioSec + catchupLeadSec;
-      const futureClientMs = nowClientMs + catchupLeadSec * 1000 - this.deviceDelayMs;
-      const futureServerMs = clientTimeToServerTime(futureClientMs, offsetMs);
-      startOffsetSec = getExpectedPlaybackOffsetSec(playback, futureServerMs);
-      targetAudioSec = targetAtFutureAudio;
-    }
-
-    if (startOffsetSec >= this.decodedBuffer.duration) {
-      this.setLocalStatus('stopped');
-      return;
-    }
 
     const source = this.ctx.createBufferSource();
     source.buffer = this.decodedBuffer;
@@ -434,34 +569,65 @@ export class SyncAudioEngine {
       }
     };
 
-    source.start(targetAudioSec, startOffsetSec);
+    source.start(plan.targetAudioSec, plan.startOffsetSec);
 
     this.activeSource = source;
-    this.anchorAudioTimeSec = targetAudioSec;
-    this.anchorTrackOffsetSec = startOffsetSec;
-    this.lastAnchorUpdateAudioSec = targetAudioSec;
-    this.lastKnownPositionSec = startOffsetSec;
+    this.anchorAudioTimeSec = plan.targetAudioSec;
+    this.anchorTrackOffsetSec = plan.startOffsetSec;
+    this.lastAnchorUpdateAudioSec = plan.targetAudioSec;
+    this.lastKnownPositionSec = plan.startOffsetSec;
     this.currentPlaybackRate = 1.0;
     if (isReschedule) {
       this.rescheduleCount += 1;
       this.lastCorrectionMode = 'reschedule';
+      this.lastRescheduleAtMs = performance.now();
     }
+    this.consecutiveRescheduleHits = 0;
 
-    const waitMs = Math.max(0, (targetAudioSec - nowAudioSec) * 1000);
-    if (waitMs > 25) {
+    if (plan.waitMs > 25) {
       this.setLocalStatus('scheduled');
       this.scheduledStartTimer = window.setTimeout(() => {
-        if (this.activeSource === source) {
-          this.setLocalStatus('playing');
-          this.emitDiagnostics();
-        }
-      }, waitMs);
+        this.verifyStartedAndPromote(source, plan.targetAudioSec, 10);
+      }, plan.waitMs);
     } else {
-      this.setLocalStatus('playing');
+      this.verifyStartedAndPromote(source, plan.targetAudioSec, 10);
     }
 
     this.startDriftLoop();
     this.emitDiagnostics();
+  }
+
+  /**
+   * Only marks the device as 'playing' once the Web Audio clock confirms the
+   * AudioContext is genuinely 'running' and has reached the scheduled start time.
+   */
+  private verifyStartedAndPromote(
+    source: AudioBufferSourceNode,
+    targetAudioSec: number,
+    attemptsLeft: number
+  ): void {
+    if (this.activeSource !== source || !this.ctx) return;
+
+    if (this.ctx.state !== 'running') {
+      this.stopSource();
+      this.blockedByAutoplay = true;
+      this.setLocalStatus('stopped');
+      this.emitDiagnostics();
+      return;
+    }
+
+    if (this.ctx.currentTime >= targetAudioSec - 0.03) {
+      this.blockedByAutoplay = false;
+      this.setLocalStatus('playing');
+      this.emitDiagnostics();
+      return;
+    }
+
+    if (attemptsLeft > 0) {
+      this.verifyPlayRetryTimer = window.setTimeout(() => {
+        this.verifyStartedAndPromote(source, targetAudioSec, attemptsLeft - 1);
+      }, 40);
+    }
   }
 
   /**
@@ -510,6 +676,12 @@ export class SyncAudioEngine {
       const nowAudio = this.ctx.currentTime;
       if (nowAudio < this.anchorAudioTimeSec + 0.15) return; // Let scheduled start settle
 
+      // Promote scheduled -> playing once Web Audio clock confirms audio thread passed anchor
+      if (this.localPlaybackStatus === 'scheduled' && nowAudio >= this.anchorAudioTimeSec) {
+        this.blockedByAutoplay = false;
+        this.setLocalStatus('playing');
+      }
+
       const nowClientMs = performance.now();
       // Expected track position adjusted by this device's manual delay
       const effectiveServerMs = clientTimeToServerTime(
@@ -523,14 +695,35 @@ export class SyncAudioEngine {
       this.lastKnownPositionSec += dt * this.currentPlaybackRate;
       this.lastAnchorUpdateAudioSec = nowAudio;
 
-      const action = computeDriftCorrection(this.lastKnownPositionSec, expectedPosSec);
+      const action = computeDriftCorrection(this.lastKnownPositionSec, expectedPosSec, {
+        rescheduleThresholdMs: 180,
+      });
       this.lastDriftMs = Math.round(action.driftMs * 10) / 10;
       this.lastCorrectionMode = action.mode;
 
       if (action.mode === 'reschedule') {
-        this.schedulePlayback(this.activePlayback, true);
+        const severeJump = Math.abs(action.driftMs) > 600;
+        const cooldownElapsed = nowClientMs - this.lastRescheduleAtMs >= 2500;
+        this.consecutiveRescheduleHits += 1;
+        if ((severeJump || this.consecutiveRescheduleHits >= 2) && cooldownElapsed) {
+          this.schedulePlayback(this.activePlayback, true);
+          return;
+        }
+        // Hold rate clamp gently until hysteresis confirms sustained drift
+        const clampedRate = action.driftMs > 0 ? 0.985 : 1.015;
+        if (this.currentPlaybackRate !== clampedRate) {
+          this.currentPlaybackRate = clampedRate;
+          try {
+            this.activeSource.playbackRate.setTargetAtTime(clampedRate, nowAudio, 0.05);
+          } catch {
+            this.activeSource.playbackRate.value = clampedRate;
+          }
+        }
+        this.emitDiagnostics();
         return;
       }
+
+      this.consecutiveRescheduleHits = 0;
 
       if (this.currentPlaybackRate !== action.playbackRate) {
         this.currentPlaybackRate = action.playbackRate;
@@ -561,6 +754,10 @@ export class SyncAudioEngine {
     if (this.scheduledStartTimer !== null) {
       window.clearTimeout(this.scheduledStartTimer);
       this.scheduledStartTimer = null;
+    }
+    if (this.verifyPlayRetryTimer !== null) {
+      window.clearTimeout(this.verifyPlayRetryTimer);
+      this.verifyPlayRetryTimer = null;
     }
     if (this.activeSource) {
       try {

@@ -209,3 +209,123 @@ export function computeDriftCorrection(
     playbackRate: Math.round(playbackRate * 10000) / 10000,
   };
 }
+
+export type StartPlanAction =
+  | 'wait_for_clock'
+  | 'blocked_autoplay'
+  | 'past_end'
+  | 'schedule';
+
+export interface PlaybackStartPlan {
+  action: StartPlanAction;
+  targetAudioSec: number;
+  startOffsetSec: number;
+  waitMs: number;
+  caughtUp: boolean;
+}
+
+/**
+ * Pure decision function for scheduling Web Audio playback.
+ * Never schedules against an unsynced monotonic epoch (offsetMs = 0),
+ * never schedules silently when AudioContext is suspended, and cleanly
+ * catches up late joiners to the live server offset.
+ */
+export function computePlaybackStartPlan(params: {
+  playback: PlaybackState;
+  hasClockSync: boolean;
+  clockOffsetMs: number;
+  contextState: AudioContextState | 'uninitialized';
+  nowClientMs: number;
+  nowAudioSec: number;
+  deviceDelayMs: number;
+  durationSec: number;
+  minFutureLeadSec?: number;
+  catchupLeadSec?: number;
+}): PlaybackStartPlan {
+  const minFutureLeadSec = params.minFutureLeadSec ?? 0.04;
+  const catchupLeadSec = params.catchupLeadSec ?? 0.12;
+
+  if (!params.hasClockSync) {
+    return {
+      action: 'wait_for_clock',
+      targetAudioSec: params.nowAudioSec,
+      startOffsetSec: params.playback.anchorOffsetSec,
+      waitMs: 0,
+      caughtUp: false,
+    };
+  }
+
+  if (params.contextState !== 'running') {
+    return {
+      action: 'blocked_autoplay',
+      targetAudioSec: params.nowAudioSec,
+      startOffsetSec: params.playback.anchorOffsetSec,
+      waitMs: 0,
+      caughtUp: false,
+    };
+  }
+
+  const targetClientMs = serverTimeToClientTime(
+    params.playback.anchorServerMs,
+    params.clockOffsetMs
+  );
+  let targetAudioSec = clientTimeToAudioTime(
+    targetClientMs,
+    params.nowClientMs,
+    params.nowAudioSec,
+    params.deviceDelayMs
+  );
+  let startOffsetSec = Math.max(0, params.playback.anchorOffsetSec);
+  let caughtUp = false;
+
+  if (targetAudioSec < params.nowAudioSec + minFutureLeadSec) {
+    const targetAtFutureAudio = params.nowAudioSec + catchupLeadSec;
+    const futureClientMs =
+      params.nowClientMs + catchupLeadSec * 1000 - params.deviceDelayMs;
+    const futureServerMs = clientTimeToServerTime(
+      futureClientMs,
+      params.clockOffsetMs
+    );
+    startOffsetSec = getExpectedPlaybackOffsetSec(params.playback, futureServerMs);
+    targetAudioSec = targetAtFutureAudio;
+    caughtUp = true;
+  }
+
+  if (params.durationSec > 0 && startOffsetSec >= params.durationSec) {
+    return {
+      action: 'past_end',
+      targetAudioSec,
+      startOffsetSec,
+      waitMs: 0,
+      caughtUp,
+    };
+  }
+
+  const waitMs = Math.max(0, (targetAudioSec - params.nowAudioSec) * 1000);
+  return {
+    action: 'schedule',
+    targetAudioSec,
+    startOffsetSec,
+    waitMs,
+    caughtUp,
+  };
+}
+
+/**
+ * Decides whether a new NTP clock offset update should immediately reschedule
+ * active playback (initial sync, stopped/pending state, or jump > threshold).
+ * Small NTP jitter updates are left to the smooth playbackRate drift loop.
+ */
+export function shouldRescheduleOnClockOffset(params: {
+  wasUnsynced: boolean;
+  prevOffsetMs: number;
+  nextOffsetMs: number;
+  localPlaybackStatus: 'stopped' | 'scheduled' | 'playing' | 'paused';
+  jumpThresholdMs?: number;
+}): boolean {
+  const threshold = params.jumpThresholdMs ?? 35;
+  if (params.wasUnsynced) return true;
+  if (params.localPlaybackStatus === 'stopped') return true;
+  return Math.abs(params.nextOffsetMs - params.prevOffsetMs) > threshold;
+}
+

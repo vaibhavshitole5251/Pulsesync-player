@@ -72,8 +72,13 @@ export class PulseSyncWsClient {
       };
       ws.send(JSON.stringify(hello));
       this.callbacks.onConnectionChange('connected');
+      // Drop stale pre-disconnect samples so reconnect converges on the live RTT/offset immediately
+      if (this.samples.length > 0 && this.reconnectAttempt === 0) {
+        this.samples = [];
+        this.latestEstimate = null;
+      }
       // Kick off rapid initial NTP burst & periodic refresh
-      this.runClockSyncBurst(8, 130);
+      this.runClockSyncBurst(8, 80);
       this.startPeriodicSync();
     };
 

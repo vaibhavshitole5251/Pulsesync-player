@@ -118,6 +118,9 @@ export default function App() {
     rescheduleCount: 0,
     wakeLockActive: false,
     wakeLockSupported: false,
+    blockedByAutoplay: false,
+    waitingForClockSync: false,
+    downloadPhase: 'idle',
   });
 
   const [countdownMs, setCountdownMs] = useState<number | null>(null);
@@ -135,9 +138,11 @@ export default function App() {
   const sessionRef = useRef<SessionState | null>(null);
   const lastAutoAdvancedTrackIdRef = useRef<string | null>(null);
   const artworkBlobUrlRef = useRef<string | null>(null);
+  const deviceDelayMsRef = useRef<number>(deviceDelayMs);
 
   snapshotRef.current = snapshot;
   sessionRef.current = session;
+  deviceDelayMsRef.current = deviceDelayMs;
 
   const showNotice = useCallback((msg: string) => {
     setNoticeMsg(msg);
@@ -246,7 +251,7 @@ export default function App() {
             rttMs: Math.round(telemetry.estimate.rttMs * 10) / 10,
             jitterMs: Math.round(telemetry.estimate.jitterMs * 10) / 10,
             syncQuality: telemetry.estimate.quality,
-            deviceDelayMs: deviceDelayMs,
+            deviceDelayMs: deviceDelayMsRef.current,
           });
         }
       },
@@ -258,13 +263,14 @@ export default function App() {
             lastCommandSeqRef.current = msg.snapshot.playback.commandSeq;
             engineRef.current?.applyPlaybackState(msg.snapshot.playback);
           }
+          const decodedId = engineRef.current?.getDecodedTrackId() || null;
           client.send({
             type: 'participant:status',
             audioContextState: engineRef.current?.getDiagnostics().contextState || 'uninitialized',
-            deviceDelayMs: deviceDelayMs,
-            downloadTrackId: engineRef.current?.getDecodedTrackId() || null,
-            downloadState: engineRef.current?.getDecodedTrackId() ? 'ready' : 'idle',
-            downloadProgress: engineRef.current?.getDecodedTrackId() ? 100 : 0,
+            deviceDelayMs: deviceDelayMsRef.current,
+            downloadTrackId: decodedId,
+            downloadState: decodedId ? 'ready' : 'idle',
+            downloadProgress: decodedId ? 100 : 0,
           });
           return;
         }
@@ -430,7 +436,15 @@ export default function App() {
 
   const downloadCurrentTrack = useCallback(async () => {
     if (!session || !currentTrack || !engineRef.current) return;
-    if (downloadedTrackId === currentTrack.id && downloadState === 'ready') return;
+    const isLocalAudio = currentTrack.format !== 'youtube' && currentTrack.format !== 'spotify';
+    const engineHasTrack = engineRef.current.getDecodedTrackId() === currentTrack.id;
+    if (
+      downloadedTrackId === currentTrack.id &&
+      downloadState === 'ready' &&
+      (!isLocalAudio || engineHasTrack)
+    ) {
+      return;
+    }
 
     if (currentTrack.format === 'youtube' || currentTrack.format === 'spotify') {
       engineRef.current.unloadTrack();
@@ -533,10 +547,29 @@ export default function App() {
       setDownloadError(null);
       return;
     }
-    if (downloadedTrackId !== currentTrack.id) {
+    const isLocalAudio = currentTrack.format !== 'youtube' && currentTrack.format !== 'spotify';
+    const engineMissingTrack =
+      isLocalAudio && engineRef.current?.getDecodedTrackId() !== currentTrack.id;
+    if (downloadedTrackId !== currentTrack.id || (downloadState === 'ready' && engineMissingTrack)) {
       void downloadCurrentTrack();
     }
-  }, [currentTrack, downloadedTrackId, downloadCurrentTrack]);
+  }, [currentTrack, downloadedTrackId, downloadState, downloadCurrentTrack]);
+
+  // Catch up playback when mobile tab returns from background
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      const snap = snapshotRef.current;
+      const engine = engineRef.current;
+      if (!snap || !engine) return;
+      wsClientRef.current?.runClockSyncBurst(6, 90);
+      if (snap.playback.status === 'playing' || snap.playback.status === 'scheduled') {
+        engine.applyPlaybackState(snap.playback);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, []);
 
   useEffect(() => {
     if (!snapshot) {
@@ -595,19 +628,36 @@ export default function App() {
     try {
       const state = await engineRef.current.unlockContext();
       if (state === 'running') {
-        setIsReady(true);
+        const snap = snapshotRef.current;
+        const active =
+          snap && snap.currentTrackIndex >= 0
+            ? snap.playlist[snap.currentTrackIndex] ?? null
+            : null;
+        const isLocal = active && active.format !== 'youtube' && active.format !== 'spotify';
+        const trackReady =
+          !active ||
+          !isLocal ||
+          engineRef.current.getDecodedTrackId() === active.id;
+
+        setIsReady(trackReady);
         reportStatus({
           type: 'participant:status',
-          isReady: true,
+          isReady: trackReady,
           audioContextState: state,
         });
-        if (snapshot && snapshot.playback.status === 'playing') {
-          engineRef.current.applyPlaybackState(snapshot.playback);
+        // engine.unlockContext() already reschedules active playback internally;
+        // ensure latest server snapshot is applied if audio wasn't previously scheduled.
+        if (snap && (snap.playback.status === 'playing' || snap.playback.status === 'scheduled')) {
+          engineRef.current.applyPlaybackState(snap.playback);
         }
-        showNotice('Audio ready on this device');
+        showNotice(
+          trackReady
+            ? 'Audio unlocked — playing in sync'
+            : 'Audio unlocked — waiting for track download to finish'
+        );
       }
     } catch {
-      setErrorMsg('Browser blocked audio playback. Please tap Ready again.');
+      setErrorMsg('Browser blocked audio playback. Please tap Join Audio again.');
     }
   };
 
@@ -1037,12 +1087,12 @@ export default function App() {
                         <div>
                           <p className="text-sm font-semibold text-[#F5F7FF]">
                             {audioNeedsUnlock
-                              ? 'Tap Ready once to enable auto-play'
+                              ? 'Tap Join Audio to enable auto-play'
                               : 'Listening for the host'}
                           </p>
                           <p className="text-xs text-[#9AA3BA] mt-1">
                             {audioNeedsUnlock
-                              ? 'When the host selects a song, this phone will download and play it automatically.'
+                              ? 'Browsers require one tap before playing sound. Once enabled, every track the host picks will download and play automatically.'
                               : 'Audio is unlocked. Any song the host picks will play here in sync automatically.'}
                           </p>
                         </div>
@@ -1050,10 +1100,11 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() => void handleUnlockAndReady()}
+                            data-testid="join-audio-btn"
                             className="w-full min-h-[54px] rounded-2xl inline-flex items-center justify-center gap-2.5 text-base font-semibold bg-[#2DD4BF] text-[#050508] hover:bg-[#5EEAD4] transition-all cursor-pointer"
                           >
-                            <CheckCircle2 className="w-5 h-5" />
-                            <span>Tap Ready to enable auto-play</span>
+                            <Volume2 className="w-5 h-5" />
+                            <span>Join Audio</span>
                           </button>
                         )}
                       </div>
@@ -1062,7 +1113,9 @@ export default function App() {
                         <div className="flex items-center justify-between text-sm">
                           <span className="inline-flex items-center gap-2 font-medium text-[#F5F7FF]">
                             <Download className="w-4 h-4 text-[#38BDF8]" />
-                            Downloading track…
+                            {audioDiag.downloadPhase === 'decoding'
+                              ? 'Decoding audio…'
+                              : 'Downloading track…'}
                           </span>
                           <span className="font-mono text-[#F5F7FF]">{downloadProgress}%</span>
                         </div>
@@ -1072,6 +1125,17 @@ export default function App() {
                             style={{ width: `${downloadProgress}%` }}
                           />
                         </div>
+                        {audioNeedsUnlock && (
+                          <button
+                            type="button"
+                            onClick={() => void handleUnlockAndReady()}
+                            data-testid="join-audio-btn"
+                            className="w-full min-h-[48px] mt-1 rounded-2xl inline-flex items-center justify-center gap-2 text-sm font-semibold bg-[#2DD4BF] text-[#050508] hover:bg-[#5EEAD4] transition-all cursor-pointer"
+                          >
+                            <Volume2 className="w-4 h-4" />
+                            <span>Join Audio (unlock while loading)</span>
+                          </button>
+                        )}
                       </div>
                     ) : downloadState === 'error' ? (
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1086,29 +1150,43 @@ export default function App() {
                           Retry download
                         </button>
                       </div>
+                    ) : audioDiag.blockedByAutoplay || audioNeedsUnlock ? (
+                      <div className="space-y-3 text-center">
+                        <p className="text-xs text-[#FDE68A]">
+                          Track downloaded! Your browser requires one tap to start playing audio.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => void handleUnlockAndReady()}
+                          data-testid="join-audio-btn"
+                          className="w-full min-h-[56px] rounded-2xl inline-flex items-center justify-center gap-2.5 text-base font-semibold bg-[#2DD4BF] text-[#050508] hover:bg-[#5EEAD4] transition-all active:scale-[0.99] cursor-pointer"
+                        >
+                          <Volume2 className="w-5 h-5" />
+                          <span>Join Audio</span>
+                        </button>
+                      </div>
                     ) : (
-                      <button
-                        type="button"
-                        onClick={() => void handleUnlockAndReady()}
-                        className={`w-full min-h-[56px] rounded-2xl inline-flex items-center justify-center gap-2.5 text-base font-semibold transition-all active:scale-[0.99] cursor-pointer ${
-                          isReady && !audioNeedsUnlock
-                            ? 'bg-[#2DD4BF]/14 border border-[#2DD4BF]/45 text-[#2DD4BF]'
-                            : 'bg-[#2DD4BF] text-[#050508] hover:bg-[#5EEAD4]'
-                        }`}
-                      >
-                        <CheckCircle2 className="w-5 h-5" />
-                        <span>
-                          {isReady && !audioNeedsUnlock
-                            ? 'Ready for auto-play'
-                            : 'Tap Ready to enable audio'}
-                        </span>
-                      </button>
-                    )}
-
-                    {currentTrack && isReady && !audioNeedsUnlock && (
-                      <p className="text-xs text-[#9AA3BA] text-center mt-2.5">
-                        {myParticipant?.name || 'This phone'} will automatically play every song the host picks.
-                      </p>
+                      <div className="space-y-2 text-center">
+                        <div className="w-full min-h-[52px] rounded-2xl inline-flex items-center justify-center gap-2.5 text-sm font-semibold bg-[#2DD4BF]/14 border border-[#2DD4BF]/45 text-[#2DD4BF]">
+                          <CheckCircle2 className="w-5 h-5" />
+                          <span>
+                            {audioDiag.waitingForClockSync
+                              ? 'Syncing clock with room…'
+                              : localPlaybackStatus === 'playing'
+                                ? 'Playing in sync'
+                                : localPlaybackStatus === 'scheduled'
+                                  ? countdownMs !== null && countdownMs > 30
+                                    ? `Starting in ${(countdownMs / 1000).toFixed(1)}s…`
+                                    : 'Starting playback…'
+                                  : localPlaybackStatus === 'paused'
+                                    ? 'Paused by host'
+                                    : 'Ready for auto-play'}
+                          </span>
+                        </div>
+                        <p className="text-xs text-[#9AA3BA]">
+                          {myParticipant?.name || 'This phone'} will automatically follow every play, pause, seek, and song change from the host.
+                        </p>
+                      </div>
                     )}
                   </div>
                 )}
