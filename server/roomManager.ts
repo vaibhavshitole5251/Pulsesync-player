@@ -360,15 +360,44 @@ export class RoomManager {
     this.broadcastParticipants(room);
   }
 
-  addTrack(room: RoomInternal, track: TrackMeta): { ok: true } | { error: string; status: number } {
+  async addTrack(
+    room: RoomInternal,
+    track: TrackMeta,
+    options?: { autoPlay?: boolean }
+  ): Promise<{ ok: true; autoPlayed: boolean } | { error: string; status: number }> {
+    const autoPlay = options?.autoPlay === true;
+
     if (room.playlist.length >= MAX_TRACKS_PER_ROOM) {
-      return { error: `Playlist limit reached (${MAX_TRACKS_PER_ROOM} tracks max).`, status: 409 };
+      if (autoPlay && room.playlist.length > 0) {
+        // Evict oldest track so Instant Play keeps working seamlessly without manual playlist cleanup
+        const [evicted] = room.playlist.splice(0, 1);
+        if (evicted.format !== 'youtube') {
+          await this.storage.deleteTrack(room.roomCode, evicted.id, evicted.format);
+        }
+        if (room.currentTrackIndex > 0) {
+          room.currentTrackIndex -= 1;
+        }
+      } else {
+        return { error: `Playlist limit reached (${MAX_TRACKS_PER_ROOM} tracks max).`, status: 409 };
+      }
     }
+
     room.playlist.push(track);
     room.expiresAtServerMs = serverNowMs() + ROOM_TTL_MS;
 
-    // Auto-select first track if none selected yet
     const wasEmpty = room.currentTrackIndex === -1;
+    if (autoPlay) {
+      const targetIdx = room.playlist.length - 1;
+      room.currentTrackIndex = targetIdx;
+      this.resetReadinessForNewTrack(room, track.id);
+      room.stateVersion++;
+      this.broadcastPlaylist(room);
+      this.broadcastParticipants(room);
+      // Extra head start so connected phones can download & decode before the beat starts
+      this.schedulePlay(room, track.id, 0, 2200);
+      return { ok: true, autoPlayed: true };
+    }
+
     if (wasEmpty) {
       room.currentTrackIndex = 0;
       room.playback = {
@@ -386,7 +415,7 @@ export class RoomManager {
     if (wasEmpty) {
       this.broadcastPlayback(room, 'track_change');
     }
-    return { ok: true };
+    return { ok: true, autoPlayed: false };
   }
 
   selectTrack(room: RoomInternal, trackId: string): boolean {
@@ -416,7 +445,9 @@ export class RoomManager {
     if (idx === -1) return false;
 
     const [removed] = room.playlist.splice(idx, 1);
-    await this.storage.deleteTrack(room.roomCode, removed.id, removed.format);
+    if (removed.format !== 'youtube') {
+      await this.storage.deleteTrack(room.roomCode, removed.id, removed.format);
+    }
 
     const wasCurrent = idx === room.currentTrackIndex;
     if (room.playlist.length === 0) {
@@ -472,7 +503,12 @@ export class RoomManager {
     return true;
   }
 
-  schedulePlay(room: RoomInternal, trackId?: string, offsetSec?: number): boolean {
+  schedulePlay(
+    room: RoomInternal,
+    trackId?: string,
+    offsetSec?: number,
+    minLeadMs?: number
+  ): boolean {
     if (room.playlist.length === 0) return false;
     let targetIdx = room.currentTrackIndex;
     if (trackId) {
@@ -487,7 +523,8 @@ export class RoomManager {
     room.currentTrackIndex = targetIdx;
 
     const now = serverNowMs();
-    const leadMs = this.computeRoomLeadMs(room);
+    const computedLead = this.computeRoomLeadMs(room);
+    const leadMs = minLeadMs ? Math.max(computedLead, minLeadMs) : computedLead;
     const startOffset =
       offsetSec !== undefined
         ? this.clampOffset(track, offsetSec)

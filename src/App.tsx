@@ -24,10 +24,12 @@ import { PulseSyncWsClient, type SyncTelemetry } from './lib/wsClient';
 import { DelaySlider } from './components/DelaySlider';
 import { DiagnosticsPanel } from './components/DiagnosticsPanel';
 import { HomeView } from './components/HomeView';
+import { InstantPlayBar } from './components/InstantPlayBar';
 import { ParticipantsList } from './components/ParticipantsList';
 import { PlaybackControls } from './components/PlaybackControls';
 import { PlaylistPanel } from './components/PlaylistPanel';
 import { QrCodeCard } from './components/QrCodeCard';
+import { YoutubeSyncPlayer } from './components/YoutubeSyncPlayer';
 
 const DELAY_STORAGE_KEY = 'pulsesync_device_delay_ms';
 
@@ -78,6 +80,7 @@ export default function App() {
   const [isReady, setIsReady] = useState(false);
   const [localPlaybackStatus, setLocalPlaybackStatus] = useState<PlaybackStatus>('stopped');
   const [positionSec, setPositionSec] = useState(0);
+  const [youtubeDurationSec, setYoutubeDurationSec] = useState(0);
   const [volume, setVolume] = useState(0.9);
   const [deviceDelayMs, setDeviceDelayMs] = useState<number>(() => loadSavedDelayMs());
 
@@ -306,10 +309,30 @@ export default function App() {
       ? snapshot.playlist[snapshot.currentTrackIndex] ?? null
       : null;
 
-  // Download and decode current track whenever it changes
+  const isYoutubeTrack = currentTrack?.format === 'youtube';
+
+  // Download and decode current track whenever it changes (skip HTTP download for YouTube links)
   const downloadCurrentTrack = useCallback(async () => {
     if (!session || !currentTrack || !engineRef.current) return;
     if (downloadedTrackId === currentTrack.id && downloadState === 'ready') return;
+
+    if (currentTrack.format === 'youtube') {
+      engineRef.current.unloadTrack();
+      setDownloadedTrackId(currentTrack.id);
+      setDownloadState('ready');
+      setDownloadProgress(100);
+      setDownloadError(null);
+      setYoutubeDurationSec(0);
+      reportStatus({
+        type: 'participant:status',
+        downloadTrackId: currentTrack.id,
+        downloadState: 'ready',
+        downloadProgress: 100,
+        isReady: true,
+      });
+      setIsReady(true);
+      return;
+    }
 
     setDownloadState('downloading');
     setDownloadProgress(0);
@@ -398,7 +421,9 @@ export default function App() {
       const nowClient = performance.now();
       const offset = syncOffsetRef.current;
 
-      if (engineRef.current) {
+      if (isYoutubeTrack) {
+        // YoutubeSyncPlayer updates positionSec smoothly from its own iframe loop
+      } else if (engineRef.current) {
         setPositionSec(engineRef.current.getCurrentPlaybackPositionSec());
       } else {
         const nowServer = clientTimeToServerTime(nowClient, offset);
@@ -426,7 +451,7 @@ export default function App() {
     }, 100);
 
     return () => window.clearInterval(id);
-  }, [snapshot, deviceDelayMs, beepServerStartMs]);
+  }, [snapshot, deviceDelayMs, beepServerStartMs, isYoutubeTrack]);
 
   // Push AudioContext state updates to server
   useEffect(() => {
@@ -576,7 +601,9 @@ export default function App() {
   };
 
   const handleHostPause = () => {
-    const pos = engineRef.current?.getCurrentPlaybackPositionSec();
+    const pos = isYoutubeTrack
+      ? positionSec
+      : engineRef.current?.getCurrentPlaybackPositionSec();
     wsClientRef.current?.send({
       type: 'host:pause',
       offsetSec: pos !== undefined && Number.isFinite(pos) ? pos : undefined,
@@ -776,7 +803,7 @@ export default function App() {
           )}
 
           {/* AudioContext suspended recovery banner */}
-          {currentTrack && audioNeedsUnlock && isReady && (
+          {currentTrack && !isYoutubeTrack && audioNeedsUnlock && isReady && (
             <div className="rounded-xl bg-[#F0B429]/14 border border-[#F0B429]/40 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-start gap-3">
                 <Volume2 className="w-5 h-5 text-[#F0B429] shrink-0 mt-0.5" />
@@ -801,28 +828,48 @@ export default function App() {
           {activeTab === 'play' && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
               <div className="lg:col-span-7 space-y-5">
-                {/* Large mobile-friendly Download & Ready card for Participants (and unlock helper for Host) */}
-                {(!isHost || audioNeedsUnlock || !currentTrack) && (
+                {/* One-tap Instant Play for Host (pick any song -> auto-play on all ready devices) */}
+                {isHost && (
+                  <InstantPlayBar
+                    roomCode={session.roomCode}
+                    authToken={session.token}
+                    onBeforePick={() => {
+                      setErrorMsg(null);
+                      void engineRef.current?.unlockContext().catch(() => {});
+                    }}
+                    onStarted={(title) => {
+                      setErrorMsg(null);
+                      showNotice(`Playing "${title}" on all ready devices`);
+                    }}
+                    onError={(m) => setErrorMsg(m)}
+                  />
+                )}
+
+                {/* Large mobile-friendly Download & Ready card for Participants */}
+                {!isHost && (
                   <div className="rounded-2xl bg-[#12151A] border border-[#232830] p-5">
                     {!currentTrack ? (
-                      <div className="text-center py-2">
-                        <p className="text-sm font-medium text-[#F1F3F5]">
-                          {isHost
-                            ? 'Add an audio track to get started'
-                            : 'Waiting for the host to pick a track'}
-                        </p>
-                        <p className="text-xs text-[#98A2B3] mt-1">
-                          {isHost
-                            ? 'Open the Playlist section below to upload MP3/WAV files or add a quick demo groove.'
-                            : 'Once a track is selected, this phone will download it automatically.'}
-                        </p>
-                        {isHost && (
+                      <div className="space-y-3 text-center py-1">
+                        <div>
+                          <p className="text-sm font-medium text-[#F1F3F5]">
+                            {audioNeedsUnlock
+                              ? 'Tap Ready once to enable auto-play'
+                              : 'Listening for the host'}
+                          </p>
+                          <p className="text-xs text-[#98A2B3] mt-1">
+                            {audioNeedsUnlock
+                              ? 'When the host picks a song, this phone will download and play it automatically.'
+                              : 'Audio is unlocked. Any song the host picks will play here in sync automatically.'}
+                          </p>
+                        </div>
+                        {audioNeedsUnlock && (
                           <button
                             type="button"
-                            onClick={() => setActiveTab('playlist')}
-                            className="mt-4 min-h-[44px] px-5 rounded-xl bg-[#FF6B35] text-[#0B0D10] text-sm font-semibold cursor-pointer"
+                            onClick={() => void handleUnlockAndReady()}
+                            className="w-full min-h-[56px] rounded-2xl inline-flex items-center justify-center gap-2.5 text-base font-semibold bg-[#2EC4A0] text-[#0B0D10] hover:bg-[#3AD4AE] transition-all cursor-pointer"
                           >
-                            Open playlist
+                            <CheckCircle2 className="w-5 h-5" />
+                            <span>Tap Ready to enable auto-play</span>
                           </button>
                         )}
                       </div>
@@ -866,18 +913,40 @@ export default function App() {
                         <CheckCircle2 className="w-6 h-6" />
                         <span>
                           {isReady && !audioNeedsUnlock
-                            ? 'Ready for synced playback'
+                            ? 'Ready for auto-play'
                             : 'Tap Ready to enable audio'}
                         </span>
                       </button>
                     )}
 
-                    {!isHost && currentTrack && isReady && !audioNeedsUnlock && (
+                    {currentTrack && isReady && !audioNeedsUnlock && (
                       <p className="text-xs text-[#98A2B3] text-center mt-2.5">
-                        {myParticipant?.name || 'This phone'} is prepared and listening for the host&apos;s scheduled start time.
+                        {myParticipant?.name || 'This phone'} will automatically play every song the host picks.
                       </p>
                     )}
                   </div>
+                )}
+
+                {isYoutubeTrack && currentTrack?.youtubeVideoId && (
+                  <YoutubeSyncPlayer
+                    videoId={currentTrack.youtubeVideoId}
+                    playback={snapshot.playback}
+                    clockOffsetMs={syncTelemetry.estimate?.offsetMs ?? 0}
+                    deviceDelayMs={deviceDelayMs}
+                    volume={volume}
+                    onStatusChange={(status, driftMs) => {
+                      setLocalPlaybackStatus(status);
+                      reportStatus({
+                        type: 'participant:status',
+                        playbackStatus: status,
+                        driftMs,
+                      });
+                    }}
+                    onTimeUpdate={(pos, dur) => {
+                      setPositionSec(pos);
+                      if (dur > 0) setYoutubeDurationSec(dur);
+                    }}
+                  />
                 )}
 
                 <PlaybackControls
@@ -886,7 +955,11 @@ export default function App() {
                   playback={snapshot.playback}
                   localStatus={localPlaybackStatus}
                   positionSec={positionSec}
-                  durationSec={audioDiag.decodedDurationSec ?? currentTrack?.durationSec ?? 0}
+                  durationSec={
+                    isYoutubeTrack
+                      ? youtubeDurationSec
+                      : audioDiag.decodedDurationSec ?? currentTrack?.durationSec ?? 0
+                  }
                   volume={volume}
                   onVolumeChange={setVolume}
                   onPlay={() => void handleHostPlay()}
@@ -896,7 +969,7 @@ export default function App() {
                   onNext={() => wsClientRef.current?.send({ type: 'host:next' })}
                   onPrev={() => wsClientRef.current?.send({ type: 'host:prev' })}
                   countdownMs={countdownMs}
-                  canPlayLocal={downloadState === 'ready'}
+                  canPlayLocal={isYoutubeTrack || downloadState === 'ready'}
                   trackCount={snapshot.playlist.length}
                 />
 

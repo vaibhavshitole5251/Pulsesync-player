@@ -8,6 +8,7 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import {
   MAX_FILE_SIZE_BYTES,
   MAX_TRACK_DURATION_SEC,
+  addYoutubeTrackSchema,
   clientWsMessageSchema,
   createDemoTrackSchema,
   createRoomRequestSchema,
@@ -16,6 +17,7 @@ import {
   type ServerWsMessage,
   type TrackMeta,
 } from './shared/protocol';
+import { buildYoutubeWatchUrl, extractYoutubeVideoId } from './shared/youtube';
 import { RoomManager, serverNowMs } from './server/roomManager';
 import { TempAudioStorage } from './server/storage';
 import {
@@ -242,14 +244,15 @@ app.post(
         uploadedAtServerMs: serverNowMs(),
       };
 
-      const added = roomManager.addTrack(auth.room, meta);
+      const autoPlay = req.body?.autoPlay === 'true';
+      const added = await roomManager.addTrack(auth.room, meta, { autoPlay });
       if ('error' in added) {
         await storage.deleteTrack(roomCode, trackId, validation.format);
         res.status(added.status).json({ error: added.error });
         return;
       }
 
-      res.status(201).json({ track: meta });
+      res.status(201).json({ track: meta, autoPlayed: added.autoPlayed });
     } catch {
       await storage.deleteFile(file.path);
       res.status(500).json({ error: 'Failed to process uploaded audio file.' });
@@ -290,7 +293,7 @@ app.post('/api/rooms/:code/tracks/demo', async (req, res) => {
     uploadedAtServerMs: serverNowMs(),
   };
 
-  const added = roomManager.addTrack(auth.room, meta);
+  const added = await roomManager.addTrack(auth.room, meta);
   if ('error' in added) {
     await storage.deleteTrack(codeResult.data, trackId, 'wav');
     res.status(added.status).json({ error: added.error });
@@ -298,6 +301,80 @@ app.post('/api/rooms/:code/tracks/demo', async (req, res) => {
   }
 
   res.status(201).json({ track: meta });
+});
+
+/** Add a YouTube link for synchronized iframe playback across connected devices (host token required). */
+app.post('/api/rooms/:code/tracks/youtube', async (req, res) => {
+  const codeResult = roomCodeSchema.safeParse(req.params.code);
+  if (!codeResult.success) {
+    res.status(400).json({ error: 'Invalid room code.' });
+    return;
+  }
+  const auth = roomManager.authenticateHttpToken(codeResult.data, getBearerToken(req), true);
+  if (!auth) {
+    res.status(403).json({ error: 'Host authorization required.' });
+    return;
+  }
+  const parsed = addYoutubeTrackSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid YouTube link.' });
+    return;
+  }
+
+  const videoId = extractYoutubeVideoId(parsed.data.url);
+  if (!videoId) {
+    res.status(400).json({
+      error: 'Please paste a valid YouTube or YouTube Music video link.',
+    });
+    return;
+  }
+
+  // Construct strictly fixed allowlisted oEmbed URL using only the validated 11-char videoId
+  let resolvedTitle = parsed.data.title?.trim() || '';
+  if (!resolvedTitle) {
+    try {
+      const watchUrl = buildYoutubeWatchUrl(videoId);
+      const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 2500);
+      try {
+        const oembedRes = await fetch(oembedUrl, { signal: controller.signal });
+        if (oembedRes.ok) {
+          const data = (await oembedRes.json()) as { title?: unknown };
+          if (typeof data.title === 'string' && data.title.trim()) {
+            resolvedTitle = data.title.trim().slice(0, 80);
+          }
+        }
+      } finally {
+        clearTimeout(timeout);
+      }
+    } catch {
+      // Fallback cleanly when oEmbed is unavailable
+    }
+  }
+
+  const trackId = `yt_${crypto.randomBytes(6).toString('hex')}`;
+  const meta: TrackMeta = {
+    id: trackId,
+    title: resolvedTitle || `YouTube Video (${videoId})`,
+    originalName: `youtube:${videoId}`,
+    mimeType: 'video/youtube',
+    format: 'youtube',
+    youtubeVideoId: videoId,
+    sizeBytes: 0,
+    durationSec: null,
+    uploadedAtServerMs: serverNowMs(),
+  };
+
+  const added = await roomManager.addTrack(auth.room, meta, {
+    autoPlay: parsed.data.autoPlay,
+  });
+  if ('error' in added) {
+    res.status(added.status).json({ error: added.error });
+    return;
+  }
+
+  res.status(201).json({ track: meta, autoPlayed: added.autoPlayed });
 });
 
 /** Download a room audio track (restricted to authorized room participants via Bearer token). */
@@ -314,8 +391,8 @@ app.get('/api/rooms/:code/tracks/:trackId/audio', async (req, res) => {
   }
 
   const track = auth.room.playlist.find((t) => t.id === req.params.trackId);
-  if (!track) {
-    res.status(404).json({ error: 'Track not found in room playlist.' });
+  if (!track || track.format === 'youtube') {
+    res.status(404).json({ error: 'Downloadable audio track not found in room playlist.' });
     return;
   }
 

@@ -307,9 +307,13 @@ export function PlaylistPanel({
                       {track.title}
                     </p>
                     <p className="text-xs text-[#98A2B3] font-mono mt-0.5 truncate">
-                      {track.format.toUpperCase()}
-                      <span aria-hidden="true" className="mx-1.5">·</span>
-                      {formatBytes(track.sizeBytes)}
+                      {track.format === 'youtube' ? 'YOUTUBE' : track.format.toUpperCase()}
+                      {track.format !== 'youtube' && (
+                        <>
+                          <span aria-hidden="true" className="mx-1.5">·</span>
+                          {formatBytes(track.sizeBytes)}
+                        </>
+                      )}
                       {track.durationSec !== null && (
                         <>
                           <span aria-hidden="true" className="mx-1.5">·</span>

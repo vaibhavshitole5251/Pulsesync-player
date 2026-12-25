@@ -27,7 +27,8 @@ export interface TrackMeta {
   title: string;
   originalName: string;
   mimeType: string;
-  format: 'mp3' | 'wav';
+  format: 'mp3' | 'wav' | 'youtube';
+  youtubeVideoId?: string;
   sizeBytes: number;
   durationSec: number | null;
   uploadedAtServerMs: number;
@@ -112,6 +113,12 @@ export const joinRoomRequestSchema = z.object({
 
 export const createDemoTrackSchema = z.object({
   preset: z.enum(['groove', 'pulse', 'chord']).optional().default('groove'),
+});
+
+export const addYoutubeTrackSchema = z.object({
+  url: z.string().trim().min(5, 'Paste a YouTube link').max(500),
+  title: z.string().trim().max(80).optional(),
+  autoPlay: z.boolean().optional().default(true),
 });
 
 export const clientWsMessageSchema = z.discriminatedUnion('type', [
