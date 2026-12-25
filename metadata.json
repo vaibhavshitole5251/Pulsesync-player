@@ -1,0 +1,6 @@
+{
+  "name": "PulseSync",
+  "description": "Synchronized group music player for smartphones using Web Audio API scheduling, NTP-style WebSocket clock sync, and shared playlists.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
