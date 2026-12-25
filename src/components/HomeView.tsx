@@ -87,7 +87,7 @@ export function HomeView({
                 No account required
               </span>
               <span aria-hidden="true">·</span>
-              <span>Local MP3 / WAV &amp; YouTube sync</span>
+              <span>Local MP3/WAV, YouTube &amp; Spotify</span>
               <span aria-hidden="true">·</span>
               <span>Up to 20 devices</span>
             </div>
@@ -116,7 +116,15 @@ export function HomeView({
                       className="flex items-center justify-between gap-3 py-2 px-3 rounded-xl bg-white/[0.04] border border-white/[0.06]"
                     >
                       <div className="flex items-center gap-3 min-w-0">
-                        <Disc3 className="w-4 h-4 text-[#8B5CF6] shrink-0" />
+                        <Disc3
+                          className={`w-4 h-4 shrink-0 ${
+                            track.format === 'spotify'
+                              ? 'text-[#1DB954]'
+                              : track.format === 'youtube'
+                                ? 'text-[#38BDF8]'
+                                : 'text-[#8B5CF6]'
+                          }`}
+                        />
                         <div className="min-w-0">
                           <p className="text-sm font-medium text-[#F5F7FF] truncate">{track.title}</p>
                           <p className="text-xs text-[#9AA3BA] truncate">

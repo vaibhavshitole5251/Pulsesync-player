@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, Music2, Plus, Trash2, Upload, Youtube } from 'lucide-react';
+import { ArrowDown, ArrowUp, Disc3, Music2, Plus, Trash2, Upload, Youtube } from 'lucide-react';
 import {
   MAX_FILE_SIZE_BYTES,
   MAX_TRACK_DURATION_SEC,
@@ -308,7 +308,9 @@ export function PlaylistPanel({
                     }`}
                   >
                     {track.format === 'youtube' ? (
-                      <Youtube className="w-4 h-4 text-[#FB7185]" />
+                      <Youtube className="w-4 h-4 text-[#38BDF8]" />
+                    ) : track.format === 'spotify' ? (
+                      <Disc3 className="w-4 h-4 text-[#1DB954]" />
                     ) : (
                       String(idx + 1).padStart(2, '0')
                     )}
@@ -329,8 +331,12 @@ export function PlaylistPanel({
                           <span aria-hidden="true" className="mx-1.5">·</span>
                         </>
                       ) : null}
-                      <span className="font-mono uppercase">{track.format}</span>
-                      {track.format !== 'youtube' && (
+                      <span className="font-mono uppercase">
+                        {track.format === 'spotify'
+                          ? `SPOTIFY ${track.spotifyType || 'EMBED'}`
+                          : track.format}
+                      </span>
+                      {track.format !== 'youtube' && track.format !== 'spotify' && (
                         <>
                           <span aria-hidden="true" className="mx-1.5">·</span>
                           <span className="font-mono">{formatBytes(track.sizeBytes)}</span>

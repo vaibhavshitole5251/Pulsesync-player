@@ -7,7 +7,7 @@ export interface RecentTrackEntry {
   id: string;
   title: string;
   artist: string | null;
-  format: 'mp3' | 'wav' | 'youtube';
+  format: 'mp3' | 'wav' | 'youtube' | 'spotify';
   durationSec: number | null;
   playedAtMs: number;
 }

@@ -40,6 +40,7 @@ import { ParticipantsList } from './components/ParticipantsList';
 import { PlaybackControls } from './components/PlaybackControls';
 import { PlaylistPanel } from './components/PlaylistPanel';
 import { QrCodeCard } from './components/QrCodeCard';
+import { SpotifyEmbedPlayer } from './components/SpotifyEmbedPlayer';
 import { YoutubeSyncPlayer } from './components/YoutubeSyncPlayer';
 
 const DELAY_STORAGE_KEY = 'pulsesync_device_delay_ms';
@@ -367,6 +368,7 @@ export default function App() {
       : null;
 
   const isYoutubeTrack = currentTrack?.format === 'youtube';
+  const isSpotifyTrack = currentTrack?.format === 'spotify';
 
   // Fetch authenticated embedded ID3 artwork as a Blob URL (never put auth token in <img src>)
   useEffect(() => {
@@ -417,7 +419,11 @@ export default function App() {
   const playbackStatus = snapshot?.playback.status;
   useEffect(() => {
     if (!currentTrack || !playbackStatus) return;
-    if (playbackStatus === 'playing' || playbackStatus === 'scheduled') {
+    if (
+      playbackStatus === 'playing' ||
+      playbackStatus === 'scheduled' ||
+      currentTrack.format === 'spotify'
+    ) {
       setRecentTracks(recordRecentTrack(currentTrack));
     }
   }, [currentTrack, playbackStatus]);
@@ -426,7 +432,7 @@ export default function App() {
     if (!session || !currentTrack || !engineRef.current) return;
     if (downloadedTrackId === currentTrack.id && downloadState === 'ready') return;
 
-    if (currentTrack.format === 'youtube') {
+    if (currentTrack.format === 'youtube' || currentTrack.format === 'spotify') {
       engineRef.current.unloadTrack();
       setDownloadedTrackId(currentTrack.id);
       setDownloadState('ready');
@@ -434,14 +440,28 @@ export default function App() {
       setDownloadError(null);
       setPositionSec(0);
       setYoutubeDurationSec(0);
-      reportStatus({
-        type: 'participant:status',
-        downloadTrackId: currentTrack.id,
-        downloadState: 'ready',
-        downloadProgress: 100,
-        isReady: true,
-      });
-      setIsReady(true);
+      if (currentTrack.format === 'youtube') {
+        reportStatus({
+          type: 'participant:status',
+          downloadTrackId: currentTrack.id,
+          downloadState: 'ready',
+          downloadProgress: 100,
+          isReady: true,
+        });
+        setIsReady(true);
+      } else {
+        setLocalPlaybackStatus('stopped');
+        reportStatus({
+          type: 'participant:status',
+          downloadTrackId: currentTrack.id,
+          downloadState: 'ready',
+          downloadProgress: 100,
+          isReady: false,
+          playbackStatus: 'stopped',
+          driftMs: null,
+        });
+        setIsReady(false);
+      }
       return;
     }
 
@@ -953,7 +973,7 @@ export default function App() {
             </div>
           )}
 
-          {currentTrack && !isYoutubeTrack && audioNeedsUnlock && isReady && (
+          {currentTrack && !isYoutubeTrack && !isSpotifyTrack && audioNeedsUnlock && isReady && (
             <div className="rounded-2xl bg-[#FBBF24]/12 border border-[#FBBF24]/35 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-start gap-3">
                 <Volume2 className="w-5 h-5 text-[#FBBF24] shrink-0 mt-0.5" />
@@ -986,17 +1006,33 @@ export default function App() {
                       setErrorMsg(null);
                       void engineRef.current?.unlockContext().catch(() => {});
                     }}
-                    onStarted={(title) => {
+                    onStarted={(title, source) => {
                       setErrorMsg(null);
-                      showNotice(`Playing "${title}" on all ready devices`);
+                      if (source === 'spotify') {
+                        showNotice(`Shared Spotify Embed "${title}" — each device taps Play inside Spotify`);
+                      } else if (source === 'youtube') {
+                        showNotice(`YouTube "${title}" loaded — sending synced play commands`);
+                      } else {
+                        showNotice(`Playing "${title}" in tight audio sync on ready devices`);
+                      }
                     }}
                     onError={(m) => setErrorMsg(m)}
+                    onClearError={() => setErrorMsg(null)}
                   />
                 )}
 
                 {!isHost && (
                   <div className="glass-panel rounded-3xl p-5">
-                    {!currentTrack ? (
+                    {isSpotifyTrack ? (
+                      <div className="text-center space-y-1">
+                        <p className="text-sm font-semibold text-[#F5F7FF]">
+                          Spotify Embed shared by host
+                        </p>
+                        <p className="text-xs text-[#9AA3BA]">
+                          Tap Play directly inside the official Spotify player below. Playback is manual on each device (not clock-synced).
+                        </p>
+                      </div>
+                    ) : !currentTrack ? (
                       <div className="space-y-3 text-center py-1">
                         <div>
                           <p className="text-sm font-semibold text-[#F5F7FF]">
@@ -1077,6 +1113,14 @@ export default function App() {
                   </div>
                 )}
 
+                {isSpotifyTrack && currentTrack?.spotifyType && currentTrack?.spotifyId && (
+                  <SpotifyEmbedPlayer
+                    spotifyType={currentTrack.spotifyType}
+                    spotifyId={currentTrack.spotifyId}
+                    title={currentTrack.title}
+                  />
+                )}
+
                 {isYoutubeTrack && currentTrack?.youtubeVideoId && (
                   <YoutubeSyncPlayer
                     videoId={currentTrack.youtubeVideoId}
@@ -1126,7 +1170,9 @@ export default function App() {
                   trackCount={snapshot.playlist.length}
                 />
 
-                <DelaySlider delayMs={deviceDelayMs} onChange={handleDeviceDelayChange} />
+                {!isSpotifyTrack && (
+                  <DelaySlider delayMs={deviceDelayMs} onChange={handleDeviceDelayChange} />
+                )}
               </div>
 
               <div className="lg:col-span-5 space-y-5">

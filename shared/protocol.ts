@@ -30,8 +30,11 @@ export interface TrackMeta {
   artworkMimeType?: string | null;
   originalName: string;
   mimeType: string;
-  format: 'mp3' | 'wav' | 'youtube';
+  format: 'mp3' | 'wav' | 'youtube' | 'spotify';
   youtubeVideoId?: string;
+  spotifyType?: 'track' | 'album' | 'playlist';
+  spotifyId?: string;
+  thumbnailUrl?: string | null;
   sizeBytes: number;
   durationSec: number | null;
   uploadedAtServerMs: number;
@@ -122,6 +125,12 @@ export const addYoutubeTrackSchema = z.object({
   url: z.string().trim().min(5, 'Paste a YouTube link').max(500),
   title: z.string().trim().max(80).optional(),
   autoPlay: z.boolean().optional().default(true),
+});
+
+export const addSpotifyTrackSchema = z.object({
+  url: z.string().trim().min(10, 'Paste a Spotify track, album, or playlist link').max(500),
+  title: z.string().trim().max(80).optional(),
+  selectImmediately: z.boolean().optional().default(true),
 });
 
 export const clientWsMessageSchema = z.discriminatedUnion('type', [

@@ -8,6 +8,7 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import {
   MAX_FILE_SIZE_BYTES,
   MAX_TRACK_DURATION_SEC,
+  addSpotifyTrackSchema,
   addYoutubeTrackSchema,
   clientWsMessageSchema,
   createDemoTrackSchema,
@@ -18,6 +19,12 @@ import {
   type TrackMeta,
 } from './shared/protocol';
 import { buildYoutubeWatchUrl, extractYoutubeVideoId } from './shared/youtube';
+import {
+  buildSpotifyUrl,
+  isShortenedSpotifyLink,
+  parseSpotifyUrl,
+  sanitizeExternalThumbnailUrl,
+} from './shared/spotify';
 import { RoomManager, serverNowMs } from './server/roomManager';
 import { parseMp3FileMetadata } from './server/metadata';
 import { TempAudioStorage } from './server/storage';
@@ -352,7 +359,9 @@ app.post('/api/rooms/:code/tracks/youtube', async (req, res) => {
 
   // Construct strictly fixed allowlisted oEmbed URL using only the validated 11-char videoId
   let resolvedTitle = parsed.data.title?.trim() || '';
-  if (!resolvedTitle) {
+  let resolvedArtist: string | null = null;
+  let resolvedThumb: string | null = null;
+  if (!resolvedTitle || !resolvedThumb) {
     try {
       const watchUrl = buildYoutubeWatchUrl(videoId);
       const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`;
@@ -361,10 +370,18 @@ app.post('/api/rooms/:code/tracks/youtube', async (req, res) => {
       try {
         const oembedRes = await fetch(oembedUrl, { signal: controller.signal });
         if (oembedRes.ok) {
-          const data = (await oembedRes.json()) as { title?: unknown };
-          if (typeof data.title === 'string' && data.title.trim()) {
+          const data = (await oembedRes.json()) as {
+            title?: unknown;
+            author_name?: unknown;
+            thumbnail_url?: unknown;
+          };
+          if (!resolvedTitle && typeof data.title === 'string' && data.title.trim()) {
             resolvedTitle = data.title.trim().slice(0, 80);
           }
+          if (typeof data.author_name === 'string' && data.author_name.trim()) {
+            resolvedArtist = data.author_name.trim().slice(0, 64);
+          }
+          resolvedThumb = sanitizeExternalThumbnailUrl(data.thumbnail_url);
         }
       } finally {
         clearTimeout(timeout);
@@ -378,6 +395,8 @@ app.post('/api/rooms/:code/tracks/youtube', async (req, res) => {
   const meta: TrackMeta = {
     id: trackId,
     title: resolvedTitle || `YouTube Video (${videoId})`,
+    artist: resolvedArtist,
+    thumbnailUrl: resolvedThumb,
     originalName: `youtube:${videoId}`,
     mimeType: 'video/youtube',
     format: 'youtube',
@@ -398,6 +417,107 @@ app.post('/api/rooms/:code/tracks/youtube', async (req, res) => {
   res.status(201).json({ track: meta, autoPlayed: added.autoPlayed });
 });
 
+/** Add a Spotify track, album, or playlist via official Spotify Embed metadata (host token required). */
+app.post('/api/rooms/:code/tracks/spotify', async (req, res) => {
+  const codeResult = roomCodeSchema.safeParse(req.params.code);
+  if (!codeResult.success) {
+    res.status(400).json({ error: 'Invalid room code.' });
+    return;
+  }
+  const auth = roomManager.authenticateHttpToken(codeResult.data, getBearerToken(req), true);
+  if (!auth) {
+    res.status(403).json({ error: 'Host authorization required.' });
+    return;
+  }
+  const parsed = addSpotifyTrackSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || 'Invalid Spotify link.',
+    });
+    return;
+  }
+
+  if (isShortenedSpotifyLink(parsed.data.url)) {
+    res.status(400).json({
+      error:
+        'Short spotify.link URLs are not supported. Open the link in Spotify and copy the full open.spotify.com URL.',
+    });
+    return;
+  }
+
+  const spotify = parseSpotifyUrl(parsed.data.url);
+  if (!spotify) {
+    res.status(400).json({
+      error: 'Please paste a valid open.spotify.com track, album, or playlist link.',
+    });
+    return;
+  }
+
+  // Strictly canonical URL built from allowlisted type + validated 22-char base62 ID
+  const canonicalUrl = buildSpotifyUrl(spotify.type, spotify.id);
+  let resolvedTitle = parsed.data.title?.trim() || '';
+  let resolvedThumb: string | null = null;
+  let oembedFound = false;
+
+  try {
+    const oembedUrl = `https://open.spotify.com/oembed?url=${encodeURIComponent(canonicalUrl)}`;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 3000);
+    try {
+      const oembedRes = await fetch(oembedUrl, { signal: controller.signal });
+      if (oembedRes.ok) {
+        oembedFound = true;
+        const data = (await oembedRes.json()) as {
+          title?: unknown;
+          thumbnail_url?: unknown;
+        };
+        if (!resolvedTitle && typeof data.title === 'string' && data.title.trim()) {
+          resolvedTitle = data.title.trim().slice(0, 80);
+        }
+        resolvedThumb = sanitizeExternalThumbnailUrl(data.thumbnail_url);
+      } else if (oembedRes.status === 404) {
+        res.status(404).json({
+          error: 'Spotify could not find that track, album, or playlist (it may be private or removed).',
+        });
+        return;
+      }
+    } finally {
+      clearTimeout(timeout);
+    }
+  } catch {
+    // Allow graceful fallback when Spotify oEmbed is temporarily unreachable
+  }
+
+  const typeLabel =
+    spotify.type === 'track' ? 'Track' : spotify.type === 'album' ? 'Album' : 'Playlist';
+  const trackId = `sp_${crypto.randomBytes(6).toString('hex')}`;
+  const meta: TrackMeta = {
+    id: trackId,
+    title: resolvedTitle || `Spotify ${typeLabel} (${spotify.id.slice(0, 6)})`,
+    artist: oembedFound ? `Spotify ${typeLabel}` : `Spotify ${typeLabel} · Embed`,
+    thumbnailUrl: resolvedThumb,
+    originalName: `spotify:${spotify.type}:${spotify.id}`,
+    mimeType: 'audio/spotify-embed',
+    format: 'spotify',
+    spotifyType: spotify.type,
+    spotifyId: spotify.id,
+    sizeBytes: 0,
+    durationSec: null,
+    uploadedAtServerMs: serverNowMs(),
+  };
+
+  const added = await roomManager.addTrack(auth.room, meta, {
+    autoPlay: false,
+    selectImmediately: parsed.data.selectImmediately,
+  });
+  if ('error' in added) {
+    res.status(added.status).json({ error: added.error });
+    return;
+  }
+
+  res.status(201).json({ track: meta, oembedResolved: oembedFound });
+});
+
 /** Download a room audio track (restricted to authorized room participants via Bearer token). */
 app.get('/api/rooms/:code/tracks/:trackId/audio', async (req, res) => {
   const codeResult = roomCodeSchema.safeParse(req.params.code);
@@ -412,7 +532,7 @@ app.get('/api/rooms/:code/tracks/:trackId/audio', async (req, res) => {
   }
 
   const track = auth.room.playlist.find((t) => t.id === req.params.trackId);
-  if (!track || track.format === 'youtube') {
+  if (!track || (track.format !== 'mp3' && track.format !== 'wav')) {
     res.status(404).json({ error: 'Downloadable audio track not found in room playlist.' });
     return;
   }

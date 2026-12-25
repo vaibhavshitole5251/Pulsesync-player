@@ -1,20 +1,25 @@
 import { useRef, useState, type FormEvent } from 'react';
-import { FolderOpen, Loader2, Play, Youtube } from 'lucide-react';
+import { Disc3, FolderOpen, Loader2, Play, Youtube } from 'lucide-react';
 import { MAX_FILE_SIZE_BYTES, MAX_TRACK_DURATION_SEC } from '../../shared/protocol';
+import { isShortenedSpotifyLink, parseSpotifyUrl } from '../../shared/spotify';
 import { extractYoutubeVideoId } from '../../shared/youtube';
+
+type MusicSourceTab = 'file' | 'youtube' | 'spotify';
 
 interface InstantPlayBarProps {
   roomCode: string;
   authToken: string;
   onBeforePick: () => void;
-  onStarted: (title: string) => void;
+  onStarted: (title: string, source: 'local' | 'youtube' | 'spotify') => void;
   onError: (message: string) => void;
+  onClearError: () => void;
 }
 
 /**
- * Dual-mode Instant Play bar on the Host Playback screen:
- * 1) Local MP3 / WAV file from phone storage (tight Web Audio API sync + ID3 artwork)
- * 2) YouTube / YouTube Music Link Sync (paste URL -> synced iframe player)
+ * Unified Music Sources bar on the Host Playback screen:
+ * 1) Local Music (MP3 / WAV) -> tight Web Audio API clock-synced playback
+ * 2) YouTube -> official YouTube IFrame API with synchronized playback commands
+ * 3) Spotify -> official Spotify Embed (shared across room; manual per-device play)
  */
 export function InstantPlayBar({
   roomCode,
@@ -22,14 +27,22 @@ export function InstantPlayBar({
   onBeforePick,
   onStarted,
   onError,
+  onClearError,
 }: InstantPlayBarProps) {
-  const [mode, setMode] = useState<'file' | 'youtube'>('file');
+  const [mode, setMode] = useState<MusicSourceTab>('file');
   const [ytUrl, setYtUrl] = useState('');
   const [ytSubmitting, setYtSubmitting] = useState(false);
+  const [spUrl, setSpUrl] = useState('');
+  const [spSubmitting, setSpSubmitting] = useState(false);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [fileName, setFileName] = useState('');
+
+  const switchMode = (next: MusicSourceTab) => {
+    setMode(next);
+    onClearError();
+  };
 
   const handleYoutubeSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -59,11 +72,54 @@ export function InstantPlayBar({
         return;
       }
       setYtUrl('');
-      onStarted(data?.track?.title || 'YouTube video');
+      onStarted(data?.track?.title || 'YouTube video', 'youtube');
     } catch {
       onError('Network error while adding YouTube link.');
     } finally {
       setYtSubmitting(false);
+    }
+  };
+
+  const handleSpotifySubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = spUrl.trim();
+    if (!trimmed) return;
+
+    if (isShortenedSpotifyLink(trimmed)) {
+      onError(
+        'Short spotify.link URLs cannot be validated directly. Open it in Spotify and copy the full open.spotify.com link.'
+      );
+      return;
+    }
+
+    const parsed = parseSpotifyUrl(trimmed);
+    if (!parsed) {
+      onError('Paste a valid Spotify track, album, or playlist link (open.spotify.com/...).');
+      return;
+    }
+
+    onClearError();
+    setSpSubmitting(true);
+    try {
+      const res = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/tracks/spotify`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ url: trimmed, selectImmediately: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        onError(data?.error || 'Could not load Spotify link.');
+        return;
+      }
+      setSpUrl('');
+      onStarted(data?.track?.title || 'Spotify Embed', 'spotify');
+    } catch {
+      onError('Network error while adding Spotify link.');
+    } finally {
+      setSpSubmitting(false);
     }
   };
 
@@ -136,9 +192,9 @@ export function InstantPlayBar({
         if (xhr.status >= 200 && xhr.status < 300) {
           try {
             const data = JSON.parse(xhr.responseText);
-            onStarted(data?.track?.title || file.name);
+            onStarted(data?.track?.title || file.name, 'local');
           } catch {
-            onStarted(file.name);
+            onStarted(file.name, 'local');
           }
         } else {
           try {
@@ -167,40 +223,66 @@ export function InstantPlayBar({
 
   return (
     <div className="glass-panel rounded-3xl p-4 sm:p-5 space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h3 className="text-sm font-semibold text-[#F5F7FF]">Share music</h3>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h3 className="text-sm font-semibold text-[#F5F7FF]">Music Sources</h3>
+          <p className="text-[11px] text-[#9AA3BA] mt-0.5">
+            {mode === 'file'
+              ? 'Tight audio sync · shared MP3/WAV buffer'
+              : mode === 'youtube'
+                ? 'Synced commands · independent YouTube players'
+                : 'Shared Spotify Embed · manual play per device'}
+          </p>
+        </div>
 
         <div
-          className="inline-flex items-center p-1 rounded-xl bg-black/45 border border-white/[0.06] gap-1"
+          className="grid grid-cols-3 p-1 rounded-xl bg-black/45 border border-white/[0.06] gap-1"
           role="tablist"
+          aria-label="Music sources"
         >
           <button
             type="button"
             role="tab"
             aria-selected={mode === 'file'}
-            onClick={() => setMode('file')}
-            className={`min-h-[36px] px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            onClick={() => switchMode('file')}
+            className={`min-h-[38px] px-2.5 sm:px-3 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
               mode === 'file'
-                ? 'bg-[#1D2133] text-[#F5F7FF] border border-white/10'
+                ? 'bg-[#1D2133] text-[#F5F7FF] border border-[#8B5CF6]/45'
                 : 'text-[#9AA3BA] hover:text-[#F5F7FF]'
             }`}
           >
-            <FolderOpen className="w-3.5 h-3.5 text-[#8B5CF6]" />
-            <span>MP3 / WAV file</span>
+            <FolderOpen className="w-3.5 h-3.5 text-[#A78BFA] shrink-0" />
+            <span>Local</span>
           </button>
+
           <button
             type="button"
             role="tab"
             aria-selected={mode === 'youtube'}
-            onClick={() => setMode('youtube')}
-            className={`min-h-[36px] px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            onClick={() => switchMode('youtube')}
+            className={`min-h-[38px] px-2.5 sm:px-3 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
               mode === 'youtube'
-                ? 'bg-[#1D2133] text-[#F5F7FF] border border-white/10'
+                ? 'bg-[#1D2133] text-[#F5F7FF] border border-[#38BDF8]/45'
                 : 'text-[#9AA3BA] hover:text-[#F5F7FF]'
             }`}
           >
-            <Youtube className="w-3.5 h-3.5 text-[#38BDF8]" />
-            <span>YouTube link</span>
+            <Youtube className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
+            <span>YouTube</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'spotify'}
+            onClick={() => switchMode('spotify')}
+            className={`min-h-[38px] px-2.5 sm:px-3 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
+              mode === 'spotify'
+                ? 'bg-[#1D2133] text-[#F5F7FF] border border-[#1DB954]/45'
+                : 'text-[#9AA3BA] hover:text-[#F5F7FF]'
+            }`}
+          >
+            <Disc3 className="w-3.5 h-3.5 text-[#1DB954] shrink-0" />
+            <span>Spotify</span>
           </button>
         </div>
       </div>
@@ -217,8 +299,8 @@ export function InstantPlayBar({
 
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <p className="text-xs text-[#9AA3BA] leading-relaxed">
-              Select an MP3 or WAV from your phone. Embedded title, artist, and artwork are shared
-              securely with every connected device and played in tight sync.
+              Pick an MP3 or WAV from your phone. Embedded title, artist, and artwork are shared
+              securely and scheduled via Web Audio API for true synchronized audio.
             </p>
             <button
               type="button"
@@ -258,7 +340,7 @@ export function InstantPlayBar({
             </div>
           )}
         </div>
-      ) : (
+      ) : mode === 'youtube' ? (
         <form onSubmit={(e) => void handleYoutubeSubmit(e)} className="space-y-2.5">
           <div className="flex flex-col sm:flex-row gap-2.5">
             <label htmlFor="instant-yt-url" className="sr-only">
@@ -289,14 +371,56 @@ export function InstantPlayBar({
               ) : (
                 <>
                   <Play className="w-4 h-4 fill-current" />
-                  <span>Play for everyone</span>
+                  <span>Load &amp; sync</span>
                 </>
               )}
             </button>
           </div>
           <p className="text-[11px] text-[#9AA3BA] leading-relaxed">
-            Syncs YouTube playback across connected phones (~100–500 ms typical). For tight
-            &lt;50 ms sync with zero ads, use MP3 / WAV files.
+            Uses the official YouTube embedded player and broadcasts play/pause/seek commands
+            (~100–500 ms typical; ads, buffering, or embed restrictions may affect individual devices).
+          </p>
+        </form>
+      ) : (
+        <form onSubmit={(e) => void handleSpotifySubmit(e)} className="space-y-2.5">
+          <div className="flex flex-col sm:flex-row gap-2.5">
+            <label htmlFor="instant-sp-url" className="sr-only">
+              Spotify track, album, or playlist link
+            </label>
+            <input
+              id="instant-sp-url"
+              type="text"
+              inputMode="url"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              value={spUrl}
+              onChange={(e) => setSpUrl(e.target.value)}
+              placeholder="Paste Spotify track, album, or playlist link…"
+              className="flex-1 min-w-0 min-h-[48px] rounded-2xl bg-black/45 border border-white/10 px-4 text-sm text-[#F5F7FF] placeholder:text-[#64748B] focus:border-[#1DB954] focus:outline-none transition-colors"
+            />
+            <button
+              type="submit"
+              disabled={spSubmitting || !spUrl.trim()}
+              className="min-h-[48px] px-5 rounded-2xl bg-[#1DB954] hover:bg-[#1ED760] text-[#050508] text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+            >
+              {spSubmitting ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Loading…</span>
+                </>
+              ) : (
+                <>
+                  <Disc3 className="w-4 h-4" />
+                  <span>Share embed</span>
+                </>
+              )}
+            </button>
+          </div>
+          <p className="text-[11px] text-[#9AA3BA] leading-relaxed">
+            Displays the official Spotify Embed on every device with artwork and title. Remote
+            play/pause/seek clock sync is not supported by Spotify Embeds—each listener taps Play
+            inside Spotify (Premium unlocks full tracks; free accounts hear 30s previews).
           </p>
         </form>
       )}

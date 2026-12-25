@@ -391,11 +391,11 @@ export function YoutubeSyncPlayer({
         <div className="flex items-center gap-2">
           <Volume2 className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
           <span>
-            YouTube Link Sync (~100–500 ms typical · ads or buffering may shift devices)
+            Synced commands · independent YouTube players (~100–500 ms typical; ads or buffering may shift devices)
           </span>
         </div>
         <span className="font-mono text-[#F5F7FF] shrink-0">
-          Drift {formatSignedMs(measuredDriftMs)}
+          Est. drift {formatSignedMs(measuredDriftMs)}
         </span>
       </div>
 

@@ -363,15 +363,16 @@ export class RoomManager {
   async addTrack(
     room: RoomInternal,
     track: TrackMeta,
-    options?: { autoPlay?: boolean }
+    options?: { autoPlay?: boolean; selectImmediately?: boolean }
   ): Promise<{ ok: true; autoPlayed: boolean } | { error: string; status: number }> {
-    const autoPlay = options?.autoPlay === true;
+    const isSpotify = track.format === 'spotify';
+    const autoPlay = !isSpotify && options?.autoPlay === true;
+    const selectImmediately = options?.selectImmediately === true;
 
     if (room.playlist.length >= MAX_TRACKS_PER_ROOM) {
-      if (autoPlay && room.playlist.length > 0) {
-        // Evict oldest track so Instant Play keeps working seamlessly without manual playlist cleanup
+      if ((autoPlay || selectImmediately) && room.playlist.length > 0) {
         const [evicted] = room.playlist.splice(0, 1);
-        if (evicted.format !== 'youtube') {
+        if (evicted.format === 'mp3' || evicted.format === 'wav') {
           await this.storage.deleteTrack(room.roomCode, evicted.id, evicted.format);
         }
         if (room.currentTrackIndex > 0) {
@@ -396,6 +397,24 @@ export class RoomManager {
       // Extra head start so connected phones can download & decode before the beat starts
       this.schedulePlay(room, track.id, 0, 2200);
       return { ok: true, autoPlayed: true };
+    }
+
+    if (selectImmediately) {
+      room.currentTrackIndex = room.playlist.length - 1;
+      room.playback = {
+        status: 'stopped',
+        trackId: track.id,
+        anchorServerMs: serverNowMs(),
+        anchorOffsetSec: 0,
+        commandSeq: room.playback.commandSeq + 1,
+        scheduledLeadMs: DEFAULT_SCHEDULE_LEAD_MS,
+      };
+      this.resetReadinessForNewTrack(room, track.id);
+      room.stateVersion++;
+      this.broadcastPlaylist(room);
+      this.broadcastParticipants(room);
+      this.broadcastPlayback(room, 'track_change');
+      return { ok: true, autoPlayed: false };
     }
 
     if (wasEmpty) {
@@ -445,7 +464,7 @@ export class RoomManager {
     if (idx === -1) return false;
 
     const [removed] = room.playlist.splice(idx, 1);
-    if (removed.format !== 'youtube') {
+    if (removed.format === 'mp3' || removed.format === 'wav') {
       await this.storage.deleteTrack(room.roomCode, removed.id, removed.format);
     }
 
@@ -519,6 +538,10 @@ export class RoomManager {
     if (targetIdx < 0 || targetIdx >= room.playlist.length) targetIdx = 0;
 
     const track = room.playlist[targetIdx];
+    if (track.format === 'spotify') {
+      // Official Spotify Embed does not expose reliable remote play/pause/seek sync
+      return this.selectTrack(room, track.id);
+    }
     const trackChanged = room.currentTrackIndex !== targetIdx || room.playback.trackId !== track.id;
     room.currentTrackIndex = targetIdx;
 
